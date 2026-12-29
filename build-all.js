@@ -9,13 +9,9 @@
  * - Linux: x64, arm64
  */
 
-import { execSync } from 'child_process';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const { execSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 
 // 需要排除的临时目录（构建其他平台时产生的）
 const TEMP_DIRS_TO_CLEAN = ['mac', 'mac-arm64', 'win-unpacked', 'win-arm64-unpacked'];
@@ -269,6 +265,8 @@ async function main() {
     results[platform] = buildPlatform(platform);
   }
   
+  if (Object.values(results).includes(false)) process.exitCode = 1;
+
   // 总结
   console.log(`\n${colors.bright}═══════════════════════════════════════════${colors.reset}`);
   log.success('构建流程执行完毕');

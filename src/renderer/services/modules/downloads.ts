@@ -1,537 +1,246 @@
-import { S3ClientManager } from '../../../shared/s3-client';
+import type { DownloadClient } from '../s3Bridge';
 import type { AppDispatch } from '../../store';
 import {
   addTransferTask,
   updateTransferTask,
-  pauseTransferTask,
   type TransferTask,
-  type TransferChunk,
 } from '../../store/slices/transfersSlice';
 import { StorageService } from '../storageService';
 
-// File System Access API 类型声明
 declare global {
   interface Window {
-    showSaveFilePicker(options?: {
-      suggestedName?: string;
-      types?: Array<{
-        description: string;
-        accept: Record<string, string[]>;
-      }>;
-    }): Promise<FileSystemFileHandle>;
-  }
-
-  interface FileSystemFileHandle {
-    createWritable(options?: { keepExistingData?: boolean }): Promise<FileSystemWritableFileStream>;
-  }
-
-  interface FileSystemWritableFileStream {
-    write(data: { type: 'write'; position: number; data: Uint8Array }): Promise<void>;
-    close(): Promise<void>;
+    showSaveFilePicker(options?: { suggestedName?: string }): Promise<FileSystemFileHandle>;
   }
 }
 
-// 可重试的错误类型
-const RETRYABLE_ERRORS = [
-  'RequestTimeTooSkewed',
-  'time difference',
-  'clock settings',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'ENOTFOUND',
-  'ECONNREFUSED',
-  'socket hang up',
-  'network error',
-  'timeout',
-];
-
-// 最大重试次数
-const MAX_RETRIES = 3;
-// 重试延迟（毫秒）
-const RETRY_DELAY = 1000;
-// 分块大小 (1MB)
 const CHUNK_SIZE = 1024 * 1024;
+const RETRYABLE = /RequestTimeTooSkewed|time difference|clock settings|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|socket hang up|network error|timeout/i;
 
-/**
- * 下载模块（支持断点续传）
- */
+interface Destination {
+  handle: FileSystemFileHandle;
+  writable: FileSystemWritableFileStream;
+  etag?: string;
+  total: number;
+  written: number;
+}
+
+async function retry<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await operation();
+    } catch (error) {
+      signal.throwIfAborted();
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
+      if (attempt >= 3 || !RETRYABLE.test(`${code} ${error}`)) throw error;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(finish, 1000 * (attempt + 1));
+        function finish() {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', finish);
+          resolve();
+        }
+        signal.addEventListener('abort', finish, { once: true });
+      });
+    }
+  }
+}
+
+// close() 会把临时文件提交到目标路径。取消和失败时必须丢弃临时内容。
+async function discard(destination: Destination) {
+  try {
+    await destination.writable.abort();
+  } catch (error) {
+    console.warn('无法释放下载写入流', error);
+  }
+}
+
 export class DownloadsService {
-  private s3ClientManager: S3ClientManager;
+  private s3ClientManager: DownloadClient;
   private dispatch: AppDispatch;
-  // 使用静态变量确保所有实例共享同一个 Map
-  private static abortControllers: Map<string, AbortController> = new Map();
-  // 存储下载文件句柄，用于断点续传
-  private static downloadHandles: Map<string, { handle: FileSystemFileHandle; writable: FileSystemWritableFileStream }> = new Map();
-  private static cancelledTaskIds: Set<string> = new Set();
+  // 文件浏览器和传输面板各自创建服务实例。
+  private static running = new Map<string, { controller: AbortController; cancelled: boolean }>();
+  private static destinations = new Map<string, Destination>();
 
-  constructor(s3ClientManager: S3ClientManager, dispatch: AppDispatch) {
+  constructor(s3ClientManager: DownloadClient, dispatch: AppDispatch) {
     this.s3ClientManager = s3ClientManager;
     this.dispatch = dispatch;
   }
 
-  private getAbortControllers(): Map<string, AbortController> {
-    return DownloadsService.abortControllers;
-  }
-
-  private getDownloadHandles(): Map<string, { handle: FileSystemFileHandle; writable: FileSystemWritableFileStream }> {
-    return DownloadsService.downloadHandles;
-  }
-
-  private getCancelledTaskIds(): Set<string> {
-    return DownloadsService.cancelledTaskIds;
-  }
-
-  // 检查错误是否可重试
-  private isRetryableError(error: any): boolean {
-    if (!error) return false;
-    const errorMessage = (error.message || error.toString() || '').toLowerCase();
-    const errorCode = (error.code || error.name || '').toLowerCase();
-
-    return RETRYABLE_ERRORS.some(pattern =>
-      errorMessage.includes(pattern.toLowerCase()) ||
-      errorCode.includes(pattern.toLowerCase())
-    );
-  }
-
-  // 延迟函数
-  private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
-
-  // 带重试机制的 S3 操作包装器
-  private async retryableS3Operation<T>(
-    operation: () => Promise<T>,
-    operationName: string,
-    maxRetries: number = MAX_RETRIES
-  ): Promise<T> {
-    let lastError: any;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        return await operation();
-      } catch (error: any) {
-        lastError = error;
-
-        // 检查是否是时间同步错误
-        const errorMessage = (error.message || error.toString() || '').toLowerCase();
-        if (errorMessage.includes('time') && errorMessage.includes('difference')) {
-          console.warn(`[${operationName}] Time sync error detected, waiting before retry...`);
-          await this.delay(RETRY_DELAY * 3);
-        } else if (this.isRetryableError(error) && attempt < maxRetries) {
-          console.log(`[${operationName}] Retrying (${attempt + 1}/${maxRetries})...`);
-          await this.delay(RETRY_DELAY * (attempt + 1));
-        } else {
-          throw error;
-        }
-      }
-    }
-
-    throw lastError;
-  }
-
-  /**
-   * 下载文件（支持断点续传）
-   */
   async downloadFile(
-    connectionId: string,
-    bucket: string,
-    key: string,
-    fileName: string
+    connectionId: string, bucket: string, key: string, fileName: string
   ): Promise<TransferTask> {
-    const taskId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    this.getCancelledTaskIds().delete(taskId);
-
-    // 先获取文件大小
-    const objectInfo = await this.s3ClientManager.headObject(connectionId, bucket, key);
-    const totalSize = objectInfo.ContentLength || 0;
-
     const task: TransferTask = {
-      id: taskId,
+      id: crypto.randomUUID(),
       type: 'download',
-      fileName,
-      key,
-      bucket,
-      connectionId,
+      fileName, key, bucket, connectionId,
       status: 'pending',
-      progress: 0,
-      speed: 0,
-      transferred: 0,
-      total: totalSize,
-      chunks: [],
+      progress: 0, speed: 0, transferred: 0, total: 0, chunks: [],
       resumable: true,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
-
     this.dispatch(addTransferTask(task));
-
-    // 创建 AbortController 用于暂停/取消
-    const abortController = new AbortController();
-    this.getAbortControllers().set(taskId, abortController);
-
-    try {
-      // 使用 File System Access API 让用户选择保存位置
-      const fileHandle = await window.showSaveFilePicker({
-        suggestedName: fileName,
-        types: [{
-          description: 'All Files',
-          accept: { '*/*': [] }
-        }]
-      });
-
-      // 创建可写流
-      const writable = await fileHandle.createWritable();
-
-      // 保存句柄用于断点续传
-      this.getDownloadHandles().set(taskId, { handle: fileHandle, writable });
-
-      return await this.downloadWithResume(
-        connectionId, bucket, key, fileName, taskId,
-        abortController, fileHandle, writable, 0, totalSize
-      );
-    } catch (error: any) {
-      // 用户取消选择文件
-      if (error.name === 'AbortError') {
-        this.dispatch(updateTransferTask({
-          id: taskId,
-          status: 'cancelled',
-        }));
-      } else {
-        const failedTask = {
-          ...task,
-          status: 'failed' as const,
-          error: error instanceof Error ? error.message : 'Download failed'
-        };
-        StorageService.saveTransferTask(failedTask);
-        this.dispatch(updateTransferTask({
-          id: taskId,
-          status: 'failed',
-          error: error instanceof Error ? error.message : 'Download failed',
-        }));
-      }
-      throw error;
-    } finally {
-      this.getAbortControllers().delete(taskId);
-      this.getCancelledTaskIds().delete(taskId);
-    }
+    return this.run(task);
   }
 
-  /**
-   * 带断点续传的下载实现
-   */
-  private async downloadWithResume(
-    connectionId: string,
-    bucket: string,
-    key: string,
-    fileName: string,
-    taskId: string,
-    abortController: AbortController,
-    fileHandle: FileSystemFileHandle,
-    writable: FileSystemWritableFileStream,
-    startByte: number,
-    totalSize: number
-  ): Promise<TransferTask> {
-    // 更新状态为下载中
-    this.dispatch(updateTransferTask({
-      id: taskId,
-      status: 'downloading',
-      speed: 0,
-      error: undefined,
-    }));
+  async resumeDownload(task: TransferTask, fileHandle?: FileSystemFileHandle): Promise<TransferTask> {
+    return this.run(task, fileHandle);
+  }
 
-    const startTime = Date.now();
-    let transferred = startByte;
-    const chunks: TransferChunk[] = [];
+  private async run(original: TransferTask, fileHandle?: FileSystemFileHandle): Promise<TransferTask> {
+    const { id, connectionId, bucket, key } = original;
+    if (DownloadsService.running.has(id)) throw new Error('下载已在进行中');
+    const run = { controller: new AbortController(), cancelled: false };
+    const { signal } = run.controller;
+    DownloadsService.running.set(id, run);
+    let destination = DownloadsService.destinations.get(id);
+    let picking = false;
+    let task: TransferTask = { ...original, speed: 0, error: undefined };
 
     try {
-      // 分块下载
-      for (let currentByte = startByte; currentByte < totalSize; currentByte += CHUNK_SIZE) {
-        // 检查是否被暂停或取消
-        if (abortController.signal.aborted) {
-          const abortError = new Error('Download aborted');
-          abortError.name = 'AbortError';
-          throw abortError;
-        }
+      // 在用户点击的调用栈内打开选择器，避免 HEAD 请求耗尽临时用户激活时间。
+      let handle = fileHandle ?? destination?.handle;
+      if (!handle) {
+        picking = true;
+        handle = await window.showSaveFilePicker({ suggestedName: task.fileName });
+        picking = false;
+      }
+      signal.throwIfAborted();
+      const info = await retry(() => this.s3ClientManager.headObject(connectionId, bucket, key), signal);
+      signal.throwIfAborted();
+      const total = info.ContentLength;
+      if (!Number.isSafeInteger(total) || total < 0) throw new Error('无法确定远端文件大小');
 
-        const endByte = Math.min(currentByte + CHUNK_SIZE - 1, totalSize - 1);
-        const range = `bytes=${currentByte}-${endByte}`;
-        const chunkNumber = Math.floor(currentByte / CHUNK_SIZE) + 1;
-
-        try {
-          // 使用 Range 请求下载分块
-          const response = await this.retryableS3Operation(
-            () => this.s3ClientManager.getObject(connectionId, bucket, key, range),
-            `downloadChunk-${chunkNumber}`
-          );
-
-          // 获取数据
-          const chunkData = await response.Body?.transformToByteArray?.() ||
-                           new Uint8Array(await new Response(response.Body).arrayBuffer());
-
-          // 写入文件
-          await writable.write({ type: 'write', position: currentByte, data: chunkData });
-
-          transferred += chunkData.byteLength;
-
-          // 计算速度和进度
-          const elapsed = (Date.now() - startTime) / 1000;
-          const speed = elapsed > 0 ? (transferred - startByte) / elapsed : 0;
-          const progress = totalSize > 0 ? (transferred / totalSize) * 100 : 0;
-
-          // 记录分块信息
-          const chunk: TransferChunk = {
-            partNumber: chunkNumber,
-            size: chunkData.byteLength,
-            etag: response.ETag || '',
-            transferred: chunkData.byteLength,
-            status: 'completed',
-          };
-          chunks.push(chunk);
-
-          // 更新进度
-          this.dispatch(updateTransferTask({
-            id: taskId,
-            progress,
-            speed,
-            transferred,
-            chunks: [...chunks],
-            updatedAt: new Date(),
-          }));
-
-          // 保存任务状态用于断点续传
-          const currentTask: TransferTask = {
-            id: taskId,
-            type: 'download',
-            fileName,
-            key,
-            bucket,
-            connectionId,
-            status: 'downloading',
-            progress,
-            speed,
-            transferred,
-            total: totalSize,
-            chunks: [...chunks],
-            resumable: true,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          };
-          StorageService.saveTransferTask(currentTask);
-        } catch (error) {
-          console.error(`Chunk ${chunkNumber} download failed:`, error);
-          throw error;
-        }
+      // 只有本次会话中仍打开的同一写入流，才含有可验证的已下载前缀。
+      // 重启、重新选文件、对象变化或没有可核对的 ETag 时，从零开始。
+      if (destination && (fileHandle || !info.ETag || destination.etag !== info.ETag ||
+        destination.total !== total || destination.written !== task.transferred)) {
+        DownloadsService.destinations.delete(id);
+        await discard(destination);
+        destination = undefined;
+      }
+      signal.throwIfAborted();
+      if (!destination) {
+        const writable = await handle.createWritable({ keepExistingData: false });
+        destination = { handle, writable, etag: info.ETag, total, written: 0 };
+        DownloadsService.destinations.set(id, destination);
       }
 
-      // 关闭写入流
-      await writable.close();
-
-      // 下载完成
-      const completedTask: TransferTask = {
-        id: taskId,
-        type: 'download',
-        fileName,
-        key,
-        bucket,
-        connectionId,
-        status: 'completed',
-        progress: 100,
-        speed: 0,
-        transferred: totalSize,
-        total: totalSize,
-        chunks,
-        resumable: true,
-        createdAt: new Date(),
-        updatedAt: new Date(),
+      const start = destination.written;
+      const started = Date.now();
+      task = {
+        ...task, status: 'downloading', total, transferred: start,
+        progress: total ? start / total * 100 : 0, chunks: start ? task.chunks : [],
+        resumedFrom: start, updatedAt: new Date(),
       };
+      signal.throwIfAborted();
+      this.dispatch(updateTransferTask(task));
+      // 重启时没有临时流，恢复入口会重新下载。
+      StorageService.saveTransferTask({ ...task, chunks: [], status: 'paused' });
 
-      this.dispatch(updateTransferTask({
-        id: taskId,
-        progress: 100,
-        speed: 0,
-        transferred: totalSize,
-        status: 'completed',
-        updatedAt: new Date(),
-      }));
+      // 每块只更新进度。分块列表在暂停、失败或完成时再交给 Redux，避免逐块复制整个数组。
+      const chunks = [...task.chunks];
+      while (destination.written < total) {
+        const position = destination.written;
+        const end = Math.min(position + CHUNK_SIZE, total) - 1;
+        const range = `bytes=${position}-${end}`;
+        const ifMatch = destination.etag;
+        const response = await retry(() => this.s3ClientManager.getObject(
+          connectionId, bucket, key, range, { signal, ifMatch }
+        ), signal);
+        signal.throwIfAborted();
 
-      // 清理
-      this.getDownloadHandles().delete(taskId);
-      StorageService.removeTransferTask(taskId);
-
-      return completedTask;
-    } catch (error: any) {
-      if (error.name === 'AbortError') {
-        const wasCancelled = this.getCancelledTaskIds().has(taskId);
-        if (wasCancelled) {
-          try {
-            await writable.close();
-          } catch (closeError) {
-            console.warn('Failed to close cancelled download stream:', closeError);
-          }
-          this.getDownloadHandles().delete(taskId);
-          StorageService.removeTransferTask(taskId);
-          this.dispatch(updateTransferTask({
-            id: taskId,
-            status: 'cancelled',
-            speed: 0,
-            error: undefined,
-          }));
-          throw error;
+        if (ifMatch && response.ETag && response.ETag !== ifMatch) {
+          throw new Error('下载过程中远端文件已变更，请重新下载');
         }
+        destination.etag ??= response.ETag;
+        if (!destination.etag && total > CHUNK_SIZE) {
+          throw new Error('远端未提供 ETag，无法验证分块下载的一致性');
+        }
+        const length = end - position + 1;
+        const partial = length < total;
+        const expectedRange = `bytes ${position}-${end}/${total}`;
+        if ((partial && (response.$metadata.httpStatusCode !== 206 || !response.ContentRange)) ||
+          (response.ContentRange && response.ContentRange !== expectedRange) ||
+          (response.ContentLength !== undefined && response.ContentLength !== length)) {
+          throw new Error('远端返回的下载范围或长度与请求不符');
+        }
+        if (!response.Body) throw new Error('下载响应缺少文件内容');
+        const data = await response.Body.transformToByteArray();
+        signal.throwIfAborted();
+        if (data.byteLength !== length) throw new Error('下载分块实际长度与请求不符');
+        await destination.writable.write({ type: 'write', position, data: new Uint8Array(data) });
+        destination.written += data.byteLength;
 
-        // 暂停 - 保存状态
-        const pausedTask: TransferTask = {
-          id: taskId,
-          type: 'download',
-          fileName,
-          key,
-          bucket,
-          connectionId,
-          status: 'paused',
-          progress: totalSize > 0 ? (transferred / totalSize) * 100 : 0,
-          speed: 0,
-          transferred,
-          total: totalSize,
-          chunks: [...chunks],
-          resumable: true,
-          createdAt: new Date(),
+        const transferred = destination.written;
+        const elapsed = Date.now() - started;
+        chunks.push({
+          partNumber: chunks.length + 1, size: length, transferred: length,
+          etag: destination.etag, status: 'completed',
+        });
+        task = {
+          ...task, chunks, transferred, progress: transferred / total * 100,
+          speed: elapsed > 0 ? (transferred - start) * 1000 / elapsed : 0,
           updatedAt: new Date(),
         };
-        StorageService.saveTransferTask(pausedTask);
-        this.dispatch(pauseTransferTask(taskId));
-      } else {
-        // 失败
-        const failedTask: TransferTask = {
-          id: taskId,
-          type: 'download',
-          fileName,
-          key,
-          bucket,
-          connectionId,
-          status: 'failed',
-          progress: totalSize > 0 ? (transferred / totalSize) * 100 : 0,
-          speed: 0,
-          transferred,
-          total: totalSize,
-          chunks: [...chunks],
-          resumable: true,
-          error: error instanceof Error ? error.message : 'Download failed',
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        };
-        StorageService.saveTransferTask(failedTask);
+        signal.throwIfAborted();
         this.dispatch(updateTransferTask({
-          id: taskId,
-          status: 'failed',
-          error: error instanceof Error ? error.message : 'Download failed',
+          id, transferred, progress: task.progress, speed: task.speed,
         }));
       }
-      throw error;
-    }
-  }
 
-  /**
-   * 恢复下载任务
-   */
-  async resumeDownload(
-    task: TransferTask,
-    fileHandle?: FileSystemFileHandle
-  ): Promise<TransferTask> {
-    const taskId = task.id;
-    const startByte = task.transferred || 0;
-    this.getCancelledTaskIds().delete(taskId);
-
-    // 创建 AbortController
-    const abortController = new AbortController();
-    this.getAbortControllers().set(taskId, abortController);
-
-    try {
-      let writable: FileSystemWritableFileStream;
-      let handle: FileSystemFileHandle;
-
-      if (fileHandle) {
-        // 使用传入的文件句柄
-        handle = fileHandle;
-        writable = await fileHandle.createWritable({ keepExistingData: true });
-      } else {
-        // 尝试获取之前保存的句柄
-        const savedHandle = this.getDownloadHandles().get(taskId);
-        if (savedHandle) {
-          handle = savedHandle.handle;
-          writable = savedHandle.writable;
-        } else {
-          // 重新选择文件
-          handle = await window.showSaveFilePicker({
-            suggestedName: task.fileName,
-            types: [{
-              description: 'All Files',
-              accept: { '*/*': [] }
-            }]
-          });
-          writable = await handle.createWritable({ keepExistingData: true });
-        }
+      signal.throwIfAborted();
+      await destination.writable.close();
+      DownloadsService.destinations.delete(id);
+      StorageService.removeTransferTask(id);
+      task = { ...task, status: 'completed', progress: 100, speed: 0, updatedAt: new Date() };
+      this.dispatch(updateTransferTask(task));
+      return task;
+    } catch (error) {
+      const dismissed = picking && error instanceof Error && error.name === 'AbortError';
+      const cancelled = run.cancelled || (dismissed && original.status === 'pending');
+      const paused = !cancelled && (signal.aborted || dismissed);
+      if (!paused && destination) {
+        DownloadsService.destinations.delete(id);
+        await discard(destination);
       }
-
-      // 保存句柄
-      this.getDownloadHandles().set(taskId, { handle, writable });
-
-      return await this.downloadWithResume(
-        task.connectionId,
-        task.bucket,
-        task.key,
-        task.fileName,
-        taskId,
-        abortController,
-        handle,
-        writable,
-        startByte,
-        task.total
-      );
-    } catch (error: any) {
-      if (error.name === 'AbortError') {
-        this.dispatch(pauseTransferTask(taskId));
-      } else {
-        this.dispatch(updateTransferTask({
-          id: taskId,
-          status: 'failed',
-          error: error instanceof Error ? error.message : 'Resume failed',
-        }));
-      }
+      task = {
+        ...task,
+        status: cancelled ? 'cancelled' : paused ? 'paused' : 'failed',
+        error: cancelled || paused ? undefined : error instanceof Error ? error.message : '下载失败',
+        speed: 0, updatedAt: new Date(),
+      };
+      if (cancelled) StorageService.removeTransferTask(id);
+      else StorageService.saveTransferTask({ ...task, chunks: [] });
+      this.dispatch(updateTransferTask(task));
+      if (cancelled || paused) throw new DOMException('下载已停止', 'AbortError');
       throw error;
     } finally {
-      this.getAbortControllers().delete(taskId);
-      this.getCancelledTaskIds().delete(taskId);
+      DownloadsService.running.delete(id);
     }
   }
 
-  /**
-   * 暂停下载
-   */
   pauseDownload(taskId: string): void {
-    const controller = this.getAbortControllers().get(taskId);
-    if (controller) {
-      controller.abort();
-    }
+    DownloadsService.running.get(taskId)?.controller.abort();
   }
 
-  /**
-   * 取消下载
-   */
   cancelDownload(taskId: string): void {
-    this.getCancelledTaskIds().add(taskId);
-    const controller = this.getAbortControllers().get(taskId);
-    if (controller) {
-      controller.abort();
+    const run = DownloadsService.running.get(taskId);
+    if (run) {
+      run.cancelled = true;
+      run.controller.abort();
+      return;
     }
-    // 清理下载句柄
-    this.getDownloadHandles().delete(taskId);
+    const destination = DownloadsService.destinations.get(taskId);
+    if (destination) {
+      DownloadsService.destinations.delete(taskId);
+      void discard(destination);
+    }
     StorageService.removeTransferTask(taskId);
   }
 
-  /**
-   * 获取下载句柄（用于断点续传检查）
-   */
-  getDownloadHandle(taskId: string): { handle: FileSystemFileHandle; writable: FileSystemWritableFileStream } | undefined {
-    return this.getDownloadHandles().get(taskId);
+  getDownloadHandle(taskId: string) {
+    return DownloadsService.destinations.get(taskId);
   }
 }

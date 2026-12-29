@@ -1,51 +1,20 @@
-import { useState, useEffect } from 'react';
-import { Provider, useDispatch } from 'react-redux';
-import { store } from './renderer/store';
-import type { AppDispatch } from './renderer/store';
-import { addTransferTask } from './renderer/store/slices/transfersSlice';
-import { StorageService } from './renderer/services/storageService';
+import { useState } from 'react';
+import { Provider, useSelector } from 'react-redux';
+import { store, type RootState } from './renderer/store';
 import Sidebar from './components/Sidebar';
 import FileBrowser from './components/FileBrowser';
 import ConnectionModal from './components/ConnectionModal';
 import TransferProgress from './components/TransferProgress';
-import type { Bucket, ConnectionItem } from './shared/types';
+import type { ConnectionItem } from './shared/types';
 import './App.css';
 
 // 内部组件
 function AppContent() {
-  const dispatch = useDispatch<AppDispatch>();
-  const [currentBucket, setCurrentBucket] = useState<Bucket | null>(null);
-  const [currentConnectionId, setCurrentConnectionId] = useState<string | null>(null);
+  const currentBucket = useSelector((state: RootState) => state.files.currentBucket);
+  const currentConnectionId = useSelector((state: RootState) => state.connections.currentConnectionId);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<ConnectionItem | null>(null);
   const [newConnectionParentId, setNewConnectionParentId] = useState<string | null>(null);
-
-  // 应用启动时恢复未完成的传输任务
-  useEffect(() => {
-    const loadUnfinishedTransfers = async () => {
-      const savedTasks = StorageService.loadTransfers();
-      if (savedTasks.length > 0) {
-        // 先加载所有任务到 store
-        savedTasks.forEach(task => {
-          dispatch(addTransferTask(task));
-        });
-        console.log(`Restored ${savedTasks.length} unfinished transfer tasks`);
-
-        console.log('Saved transfer tasks are available for manual resume');
-      }
-    };
-
-    loadUnfinishedTransfers();
-  }, [dispatch]);
-
-  const handleConnectionSelect = (connectionId: string) => {
-    setCurrentConnectionId(connectionId);
-    setCurrentBucket(null);
-  };
-
-  const handleBucketSelect = (bucket: Bucket) => {
-    setCurrentBucket(bucket);
-  };
 
   const handleAddConnection = (parentId: string | null) => {
     setNewConnectionParentId(parentId);
@@ -76,15 +45,14 @@ function AppContent() {
           <Sidebar 
             onAddConnection={handleAddConnection}
             onEditConnection={handleEditConnection}
-            onConnectionSelect={handleConnectionSelect}
-            onBucketSelect={handleBucketSelect}
           />
         </aside>
         
         <div className="app-workspace">
           {currentConnectionId ? (
-            currentConnectionId && currentBucket ? (
+            currentBucket ? (
               <FileBrowser
+                key={currentBucket.id}
                 bucket={currentBucket}
                 connectionId={currentConnectionId}
               />
@@ -119,7 +87,7 @@ function AppContent() {
                 <h3>功能特性：</h3>
                 <ul>
                   <li>✓ 自定义目录结构管理连接</li>
-                  <li>✓ 文件/文件夹上传下载</li>
+                  <li>✓ 文件上传下载、文件夹上传</li>
                   <li>✓ 分片上传大文件</li>
                   <li>✓ 预签名链接生成</li>
                   <li>✓ 拖拽支持</li>
@@ -132,13 +100,11 @@ function AppContent() {
       </main>
 
       {/* 连接管理弹窗 */}
-      <ConnectionModal
-        isOpen={isModalOpen}
+      {isModalOpen && <ConnectionModal
         onClose={handleCloseModal}
         editingItem={editingItem}
         parentId={newConnectionParentId}
-        onConnectionSelect={handleConnectionSelect}
-      />
+      />}
 
       {/* 底部传输进度栏 */}
       <TransferProgress />

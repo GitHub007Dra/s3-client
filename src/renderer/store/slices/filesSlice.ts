@@ -16,6 +16,7 @@ const filesSlice = createSlice({
   name: 'files',
   initialState,
   reducers: {
+    resetFiles: () => initialState,
     setBuckets: (state, action: PayloadAction<Bucket[]>) => {
       state.buckets = action.payload;
     },
@@ -53,6 +54,7 @@ const filesSlice = createSlice({
 });
 
 export const {
+  resetFiles,
   setBuckets,
   setCurrentBucket,
   setFiles,

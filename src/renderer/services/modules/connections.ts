@@ -1,4 +1,4 @@
-import type { ConnectionConfig, PresignedUrl } from '../../../shared/types';
+import type { ConnectionConfig } from '../../../shared/types';
 import type { AppDispatch } from '../../store';
 import { setItems, setCurrentConnection, setLoading, setError } from '../../store/slices/connectionsSlice';
 import { BucketsService } from './buckets';
@@ -32,6 +32,9 @@ export class ConnectionsService {
 
       const connections = validConnections.filter(Boolean) as ConnectionConfig[];
       
+      const chooseDefault = connections.length > 0 && !connections.some(c => c.isDefault);
+      if (chooseDefault) connections[0] = { ...connections[0], isDefault: true };
+
       // Convert to ConnectionItem format and dispatch
       const items = connections.map(conn => ({
         id: conn.id,
@@ -46,8 +49,7 @@ export class ConnectionsService {
       this.dispatch(setItems(items));
       
       // Set first connection as default if none is set
-      if (connections.length > 0 && !connections.find(c => c.isDefault)) {
-        connections[0].isDefault = true;
+      if (chooseDefault) {
         this.dispatch(setCurrentConnection(connections[0].id));
       }
 

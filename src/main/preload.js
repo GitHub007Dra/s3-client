@@ -1,17 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('electronAPI', {
-  ping: () => ipcRenderer.invoke('ping'),
-  // Add more exposed APIs here for S3 operations
+// 只暴露本应用的连接读写，不提供任意通道调用或通用解密能力。
+contextBridge.exposeInMainWorld('credentialsStore', {
+  load: () => ipcRenderer.invoke('credentials:load'),
+  save: (data) => ipcRenderer.invoke('credentials:save', data),
 });
 
-window.addEventListener('DOMContentLoaded', () => {
-  const replaceText = (selector, text) => {
-    const element = document.getElementById(selector);
-    if (element) element.innerText = text;
-  };
-
-  for (const type of ['chrome', 'node', 'electron']) {
-    replaceText(`${type}-version`, process.versions[type]);
-  }
-});
+require('./s3Preload');

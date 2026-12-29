@@ -7,9 +7,7 @@
   },
   "files": [
     "dist/main/**/*",
-    "dist/assets/**/*",
-    "dist/icons/**/*",
-    "dist/index.html",
+    "dist/renderer/**/*",
     "package.json",
     "build/**/*"
   ],

@@ -20,7 +20,7 @@
 - 文件管理：支持目录式浏览、创建文件夹、上传文件、上传文件夹、下载文件、删除文件/文件夹。
 - 分享链接：为对象生成预签名下载链接。
 - 传输中心：集中展示上传/下载任务、进度、速度、暂停、继续、取消和清理已完成任务。
-- 本地持久化：连接配置、主题和可恢复传输任务会保存在本地。
+- 本地持久化：连接配置通过操作系统密钥服务加密，可恢复的传输任务元数据保存在本地。
 - 跨平台打包：当前配置支持 macOS、Windows、Linux 构建。
 
 ## 界面与流程
@@ -43,16 +43,21 @@ flowchart TB
   Services["Renderer Services<br/>Buckets / Objects / Uploads / Downloads"]
   Manager["S3ClientManager<br/>AWS SDK v3 client pool"]
   S3["S3-compatible storage"]
-  Storage["StorageService<br/>localStorage / sessionStorage"]
-  Electron["Electron Main<br/>window + dock icon + preload"]
+  Storage["任务元数据<br/>localStorage"]
+  Vault["连接配置<br/>safeStorage"]
+  Electron["Electron 主进程"]
+  Bridge["沙箱 preload<br/>限定 IPC 方法"]
 
   UI --> Store
   UI --> Services
   Services --> Store
-  Services --> Manager
+  Services --> Bridge
+  Bridge --> Electron
+  Electron --> Manager
+  Electron --> Vault
   Manager --> S3
   Store <--> Storage
-  Electron --> UI
+  Store --> Bridge
 ```
 
 ## 技术栈
@@ -60,7 +65,7 @@ flowchart TB
 - 桌面容器：Electron 40
 - 前端：React 19、TypeScript、Vite
 - 状态管理：Redux Toolkit、React Redux
-- S3 操作：`@aws-sdk/client-s3`、`@aws-sdk/lib-storage`、`@aws-sdk/s3-request-presigner`
+- S3 操作：`@aws-sdk/client-s3`、`@aws-sdk/s3-request-presigner`
 - 图标：lucide-react
 - 打包：electron-builder
 
@@ -68,7 +73,7 @@ flowchart TB
 
 要求：
 
-- Node.js 20+
+- Node.js 20.19+ 或 22.12+
 - npm
 - macOS / Windows / Linux
 
@@ -84,7 +89,16 @@ npm install
 npm run dev
 ```
 
-这会同时启动 Vite 开发服务器和 Electron。
+该命令先编译主进程和 preload，再启动 Vite 和 Electron。开发模式固定使用 `http://localhost:5173`，端口已占用时会退出。修改主进程或 preload 后请重新启动。浏览器预览仅用于检查界面，S3 操作需要 Electron。
+
+## 验证
+
+```bash
+npm run check
+npm run test:electron
+```
+
+第一条命令运行 ESLint、前端、主进程和测试的类型检查以及离线回归测试。第二条命令构建应用并用独立的临时 Electron 配置和本机模拟 S3 服务做集成测试，需要图形环境。测试会模拟系统密钥服务不可用，验证警示条和会话模式。
 
 ## 打包
 
@@ -105,14 +119,13 @@ npm run build:linux
 当前 macOS 机器只打 Apple Silicon DMG，可使用：
 
 ```bash
-npm exec vite -- build
-node build.js
+npm run build:app
 npx electron-builder --mac dmg --arm64 --config electron-builder.json \
-  -c.electronDist=/Users/wangchuxiang/IdeaProjects/s3-client/node_modules/electron/dist \
+  -c.electronDist="$PWD/node_modules/electron/dist" \
   -c.mac.target=dmg
 ```
 
-生成产物位于 `dist/`，例如：
+前端和主进程分别输出到 `dist/renderer/` 和 `dist/main/`。构建前端时会清理 `dist/renderer/`，保留已有安装包。`npm run build:clean` 会清空整个 `dist/` 再打包。安装包示例如下。
 
 ```text
 dist/S3 Client-0.0.0-mac-arm64.dmg
@@ -131,6 +144,8 @@ s3-client/
 │   │   ├── services/       # S3 业务服务
 │   │   └── store/          # Redux store 和 slices
 │   └── shared/             # S3 client manager 和共享类型
+├── tests/                  # 离线回归和 Electron 集成测试
+├── dev.mjs                 # 开发启动脚本
 ├── build.js                # main process 编译脚本
 ├── build-all.js            # 多平台构建脚本
 ├── electron-builder.json   # electron-builder 配置
@@ -147,12 +162,15 @@ s3-client/
 6. 使用工具栏或文件列表操作上传、下载、删除、创建文件夹和生成分享链接。
 7. 在传输中心查看任务进度，必要时暂停、继续、取消或清理完成任务。
 
-## 注意事项
+## 连接和传输行为
 
 - Region 默认使用 `us-east-1`，多数 S3 兼容服务可以不手动填写。
-- 连接凭证保存在本地存储中。不要在不受信任的设备上保存生产环境密钥。
-- 上传任务的本地 `File` 对象无法跨应用重启持久化；失败后重试可能需要重新选择同一个文件。
-- 下载任务使用分块 Range 请求保存进度，恢复时可能需要重新确认保存位置。
+- 连接配置由主进程使用 Electron `safeStorage` 加密，保存到应用用户数据目录中的 `connections.enc`。开发模式使用独立的 `connections.dev.enc`。渲染进程在运行时仍需持有配置以供编辑。
+- 首次启动会迁移旧版明文配置。加密写入并回读一致后，才会删除对应的旧数据。遇到密钥服务不可用、Linux 仅提供明文后端、文件无法读取等情况，应用会显示提示，当前更改仅在本次会话有效。迁移失败或两份数据冲突时，旧版明文可能仍留在本机。
+- 浏览目录会读取所有服务端分页，列表每页显示 200 项。递归删除会先列出全部对象键，再每批最多删除 1000 个。服务明确不支持批量删除时逐个处理。删除不具备事务性，部分失败时请刷新核对剩余对象。
+- 文件浏览器的选择和拖放共用两个上传名额。大于 5 MiB 的文件使用分片上传，单文件最多并行 4 片。上传重试从头开始，重启后需重新选择原文件。尚未开始的排队项仅保存在内存中。若取消时网络中断，远端可能残留未完成的分片。
+- 下载使用 1 MiB 分块。大于 1 MiB 的对象需要有效的 ETag、HTTP 206 和 Content-Range。只有同一会话、写入流仍然可用且远端对象版本一致时才从断点继续。重新选择文件、重启应用或远端版本变化后，从头下载。取消或下载失败时丢弃临时写入。
+- 任务名称、桶名、对象键、进度等元数据保存在本机 localStorage。启动时仅恢复任务记录，由用户手动继续。
 - macOS 未配置 Developer ID 签名和 notarization 时，首次运行可能需要在系统设置中允许打开。
 
 ## 常用脚本
@@ -165,6 +183,11 @@ s3-client/
 | `npm run build:win` | 构建 Windows 安装包 |
 | `npm run build:linux` | 构建 Linux 安装包 |
 | `npm run lint` | 运行 ESLint |
+| `npm run typecheck` | 检查 TypeScript 类型 |
+| `npm test` | 运行离线测试 |
+| `npm run check` | 运行全部静态检查和离线测试 |
+| `npm run build:app` | 编译应用，不生成安装包 |
+| `npm run test:electron` | 构建并运行 Electron 集成测试 |
 
 ## 项目状态
 

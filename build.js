@@ -1,19 +1,12 @@
-import { build } from 'esbuild';
-import fs from 'fs';
+const { build } = require('esbuild');
 
-// Build main process as CJS
-await build({
-  entryPoints: ['src/main/index.ts'],
+// Electron's sandboxed preload cannot require local modules at runtime.
+build({
+  entryPoints: ['src/main/index.ts', 'src/main/preload.js'],
   bundle: true,
   platform: 'node',
-  target: 'node20',
+  target: 'node22',
   format: 'cjs',
-  outfile: 'dist/main/index.js',
-  external: ['electron']
-});
-
-// Copy preload.js
-fs.mkdirSync('dist/main', { recursive: true });
-fs.copyFileSync('src/main/preload.js', 'dist/main/preload.js');
-
-console.log('Main process built successfully!');
+  outdir: 'dist/main',
+  external: ['electron'],
+}).catch(() => { process.exitCode = 1; });

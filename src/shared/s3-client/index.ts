@@ -1,47 +1,15 @@
-import { S3Client, ListBucketsCommand, CreateBucketCommand, DeleteBucketCommand, ListObjectsCommand, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand, CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client, ListBucketsCommand, CreateBucketCommand, DeleteBucketCommand,
+  ListObjectsCommand, GetObjectCommand, PutObjectCommand, DeleteObjectCommand,
+  DeleteObjectsCommand, CopyObjectCommand, CreateMultipartUploadCommand,
+  UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand,
+  HeadObjectCommand, type BucketLocationConstraint, type GetObjectCommandOutput,
+  type PutObjectCommandInput,
+} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
-export interface ConnectionConfig {
-  id: string;
-  name: string;
-  endpoint: string;
-  region: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-  sessionToken?: string;
-  isDefault?: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-export interface S3ServiceConfig {
-  service: 's3' | 's3-object-lambda' | 's3-control' | 's3-data-landsat' | 's3-data-archive';
-  signingRegion?: string;
-  signingService?: string;
-}
-
-export interface S3Object {
-  key: string;
-  size: number;
-  etag: string;
-  lastModified: Date;
-  storageClass: string;
-  owner?: {
-    displayName: string;
-    id: string;
-  };
-  metadata?: Record<string, string>;
-}
-
-export interface S3Bucket {
-  name: string;
-  creationDate: Date;
-  region: string;
-  owner?: {
-    displayName: string;
-    id: string;
-  };
-}
+import type { ConnectionConfig, S3Bucket, S3Object } from '../types';
+export type { ConnectionConfig, S3Bucket, S3Object, S3ServiceConfig } from '../types';
 
 export class S3ClientManager {
   private clients: Map<string, S3Client> = new Map();
@@ -60,49 +28,32 @@ export class S3ClientManager {
   }
 
   async connect(config: ConnectionConfig): Promise<void> {
-    console.log('[S3ClientManager] connect called with config:', {
-      id: config.id,
-      name: config.name,
-      endpoint: config.endpoint,
-      region: config.region,
-      hasAccessKey: !!config.accessKeyId,
-      hasSecretKey: !!config.secretAccessKey,
-    });
-    
-    // 阿里云 OSS 特殊处理
-    const isAliyunOSS = config.endpoint.includes('aliyuncs.com');
-    console.log('[S3ClientManager] Is Aliyun OSS:', isAliyunOSS);
-    
-    // 保留完整的 endpoint URL（带 https://）
-    const endpointUrl = config.endpoint.startsWith('http')
-      ? config.endpoint
-      : `https://${config.endpoint}`;
-    
-    const s3Config: any = {
-      endpoint: endpointUrl,
+    const url = new URL(config.endpoint.includes('://') ? config.endpoint : 'https://' + config.endpoint);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error('请填写有效的 HTTP 或 HTTPS Endpoint，不要包含凭证、查询参数或片段');
+    }
+    const isAliyunOSS = url.hostname.endsWith('.aliyuncs.com');
+    const endpoint = url.href;
+
+    // 同一连接更新凭证时复用 HTTP 池，以免中断旧客户端仍在执行的请求。
+    const previous = this.clients.get(config.id);
+    const client = new S3Client({
+      requestHandler: previous?.config.requestHandler,
+      endpoint,
       region: config.region || 'us-east-1',
       credentials: {
         accessKeyId: config.accessKeyId,
         secretAccessKey: config.secretAccessKey,
         sessionToken: config.sessionToken,
       },
-      forcePathStyle: !isAliyunOSS, // 阿里云 OSS 不需要 forcePathStyle
-    };
-
-    console.log('[S3ClientManager] Creating S3Client with config:', {
-      endpoint: s3Config.endpoint,
-      region: s3Config.region,
-      forcePathStyle: s3Config.forcePathStyle,
+      forcePathStyle: !isAliyunOSS,
     });
-    
-    const client = new S3Client(s3Config);
-    console.log('[S3ClientManager] S3Client created, storing in map');
     this.clients.set(config.id, client);
     this.configs.set(config.id, config);
-    console.log('[S3ClientManager] Client stored successfully');
   }
 
   disconnect(connectionId: string): void {
+    this.clients.get(connectionId)?.destroy();
     this.clients.delete(connectionId);
     this.configs.delete(connectionId);
   }
@@ -123,63 +74,33 @@ export class S3ClientManager {
       const command = new ListBucketsCommand({});
       await client.send(command);
       return true;
-    } catch (error) {
-      console.error('Connection test failed:', error);
+    } catch {
       return false;
     }
   }
 
   async listBuckets(connectionId: string): Promise<S3Bucket[]> {
-    console.log('[S3ClientManager] listBuckets called for connectionId:', connectionId);
-    
     const client = this.getClient(connectionId);
-    console.log('[S3ClientManager] Client found:', !!client);
-    
-    if (!client) {
-      console.error('[S3ClientManager] No client found for connectionId:', connectionId);
-      throw new Error('No client found for connection');
-    }
+    if (!client) throw new Error('No client found for connection');
 
-    console.log('[S3ClientManager] Sending ListBucketsCommand...');
-    const command = new ListBucketsCommand({});
-    
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
     try {
-      // 添加超时处理
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => {
-        console.error('[S3ClientManager] Request timeout after 30 seconds');
-        controller.abort();
-      }, 30000);
-      
-      const response = await client.send(command, {
+      const response = await client.send(new ListBucketsCommand({}), {
         abortSignal: controller.signal,
       });
-      
-      clearTimeout(timeoutId);
-      console.log('[S3ClientManager] ListBuckets response:', response);
-      console.log('[S3ClientManager] Buckets in response:', response.Buckets);
-      
-      const buckets = (response.Buckets || []).map(bucket => ({
+      return (response.Buckets || []).map(bucket => ({
         name: bucket.Name || '',
         creationDate: bucket.CreationDate || new Date(),
         region: this.getConfig(connectionId)?.region || '',
       }));
-      
-      console.log('[S3ClientManager] Mapped buckets:', buckets);
-      return buckets;
-    } catch (error: any) {
-      console.error('[S3ClientManager] Error in listBuckets:', error.name, error.message);
-      if (error.name === 'AbortError') {
+    } catch (error) {
+      if (controller.signal.aborted) {
         throw new Error('请求超时，请检查网络连接和Endpoint配置');
       }
-      if (error.$fault === 'client') {
-        console.error('[S3ClientManager] Client error - 可能的原因:');
-        console.error('  - Endpoint 地址错误');
-        console.error('  - 凭证无效');
-        console.error('  - 网络无法访问');
-        console.error('  - CORS 配置问题');
-      }
       throw error;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -190,7 +111,7 @@ export class S3ClientManager {
     const command = new CreateBucketCommand({
       Bucket: name,
       CreateBucketConfiguration: region ? {
-        LocationConstraint: region as any
+        LocationConstraint: region as BucketLocationConstraint
       } : undefined
     });
 
@@ -214,44 +135,133 @@ export class S3ClientManager {
     await client.send(command);
   }
 
-  async listObjects(connectionId: string, bucket: string, prefix?: string): Promise<S3Object[]> {
+  // 保留 ListObjects v1，兼容仅实现 Marker 分页的存储服务。
+  private async *objectPages(client: S3Client, bucket: string, prefix: string, delimiter?: '/') {
+    let marker: string | undefined;
+    const markers = new Set<string>();
+    while (true) {
+      const page = await client.send(new ListObjectsCommand({
+        Bucket: bucket,
+        Prefix: prefix,
+        Delimiter: delimiter,
+        Marker: marker,
+      }));
+      for (const { Key } of page.Contents ?? []) {
+        if (!Key || !Key.startsWith(prefix)) {
+          throw new Error('存储服务返回了范围外的对象，已停止操作');
+        }
+      }
+      if (!delimiter && page.CommonPrefixes?.length) {
+        throw new Error('存储服务未返回目录下的完整对象列表');
+      }
+      yield page;
+      if (!page.IsTruncated) return;
+
+      // 未指定 Delimiter 时 AWS 不提供 NextMarker，续页要用最后一个对象的 Key。
+      marker = page.NextMarker || page.Contents?.at(-1)?.Key || page.CommonPrefixes?.at(-1)?.Prefix;
+      if (!marker || markers.has(marker)) {
+        throw new Error('对象分页标记缺失或重复，无法获取完整列表');
+      }
+      markers.add(marker);
+    }
+  }
+
+  async listObjects(connectionId: string, bucket: string, prefix = '', delimiter?: '/'): Promise<S3Object[]> {
     const client = this.getClient(connectionId);
     if (!client) throw new Error('No client found for connection');
 
-    const command = new ListObjectsCommand({
-      Bucket: bucket,
-      Prefix: prefix
-    });
-
-    const response = await client.send(command);
-    
-    return (response.Contents || []).map(obj => ({
-      key: obj.Key || '',
-      size: obj.Size || 0,
-      etag: obj.ETag || '',
-      lastModified: obj.LastModified || new Date(),
-      storageClass: obj.StorageClass || '',
-      owner: obj.Owner ? {
-        displayName: obj.Owner.DisplayName || '',
-        id: obj.Owner.ID || ''
-      } : undefined
-    }));
+    const objects = new Map<string, S3Object>();
+    for await (const page of this.objectPages(client, bucket, prefix, delimiter)) {
+      for (const obj of page.Contents ?? []) {
+        if (!obj.Key) continue;
+        objects.set(obj.Key, {
+          key: obj.Key,
+          size: obj.Size ?? 0,
+          etag: obj.ETag ?? '',
+          lastModified: obj.LastModified ?? new Date(),
+          storageClass: obj.StorageClass ?? '',
+          owner: obj.Owner ? {
+            displayName: obj.Owner.DisplayName ?? '',
+            id: obj.Owner.ID ?? '',
+          } : undefined,
+        });
+      }
+      for (const { Prefix: key } of page.CommonPrefixes ?? []) {
+        if (!key || !key.startsWith(prefix) || !key.endsWith('/')) {
+          throw new Error('存储服务返回了无效的目录前缀');
+        }
+        if (!objects.has(key)) {
+          objects.set(key, { key, size: 0, etag: '', lastModified: new Date(0), storageClass: '' });
+        }
+      }
+    }
+    return [...objects.values()];
   }
 
-  async getObject(connectionId: string, bucket: string, key: string, range?: string): Promise<any> {
+  async deleteFolder(connectionId: string, bucket: string, prefix: string): Promise<void> {
+    if (!prefix || !prefix.endsWith('/')) throw new Error('删除目录需要明确的目录前缀');
+    const client = this.getClient(connectionId);
+    if (!client) throw new Error('No client found for connection');
+
+    // 完整列举成功再删除，避免翻页失败或遍历期间删除导致漏项。
+    const keys = new Set<string>();
+    for await (const page of this.objectPages(client, bucket, prefix)) {
+      for (const { Key } of page.Contents ?? []) {
+        if (Key) keys.add(Key);
+      }
+    }
+
+    const allKeys = [...keys];
+    let batchSupported = true;
+    for (let i = 0; i < allKeys.length; i += 1000) {
+      const batch = allKeys.slice(i, i + 1000);
+      if (batchSupported) {
+        try {
+          const result = await client.send(new DeleteObjectsCommand({
+            Bucket: bucket,
+            Delete: { Objects: batch.map(Key => ({ Key })), Quiet: true },
+          }));
+          // DeleteObjects 即使 HTTP 200 也可能仅部分成功。
+          const failure = result.Errors?.[0];
+          if (failure) {
+            throw new Error(`部分对象删除失败，${failure.Key}（${failure.Code || failure.Message}）`);
+          }
+          continue;
+        } catch (error) {
+          // 仅在明确不支持批量删除时降级，权限或网络错误交给调用方处理。
+          const cause = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+          const status = cause?.$metadata?.httpStatusCode;
+          if (status !== 501 && status !== 405 &&
+              !['NotImplemented', 'MethodNotAllowed', 'UnsupportedOperation'].includes(cause?.name ?? '')) {
+            throw error;
+          }
+          batchSupported = false;
+        }
+      }
+      for (const key of batch) {
+        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      }
+    }
+  }
+
+  async getObject(
+    connectionId: string, bucket: string, key: string, range?: string,
+    options?: { signal?: AbortSignal; ifMatch?: string },
+  ): Promise<GetObjectCommandOutput> {
     const client = this.getClient(connectionId);
     if (!client) throw new Error('No client found for connection');
 
     const command = new GetObjectCommand({
       Bucket: bucket,
       Key: key,
-      ...(range && { Range: range })
+      Range: range,
+      IfMatch: options?.ifMatch,
     });
 
-    return await client.send(command);
+    return client.send(command, { abortSignal: options?.signal });
   }
 
-  async putObject(connectionId: string, bucket: string, key: string, body: Buffer | Uint8Array | Blob | ReadableStream | undefined, metadata?: Record<string, string>): Promise<S3Object> {
+  async putObject(connectionId: string, bucket: string, key: string, body: PutObjectCommandInput['Body'], metadata?: Record<string, string>): Promise<S3Object> {
     const client = this.getClient(connectionId);
     if (!client) throw new Error('No client found for connection');
 
@@ -266,10 +276,10 @@ export class S3ClientManager {
     
     return {
       key,
-      size: (response as any).ContentLength || 0,
+      size: body instanceof Uint8Array ? body.byteLength : body instanceof Blob ? body.size : 0,
       etag: response.ETag || '',
-      lastModified: (response as any).LastModified || new Date(),
-      storageClass: (response as any).StorageClass || '',
+      lastModified: new Date(),
+      storageClass: '',
     };
   }
 
@@ -299,10 +309,10 @@ export class S3ClientManager {
     
     return {
       key: destinationKey,
-      size: (response as any).CopyObjectResult?.ContentLength || 0,
-      etag: (response as any).CopyObjectResult?.ETag || '',
-      lastModified: (response as any).CopyObjectResult?.LastModified || new Date(),
-      storageClass: (response as any).CopyObjectResult?.StorageClass || '',
+      size: 0,
+      etag: response.CopyObjectResult?.ETag || '',
+      lastModified: response.CopyObjectResult?.LastModified || new Date(),
+      storageClass: '',
     };
   }
 
@@ -320,7 +330,7 @@ export class S3ClientManager {
     return response.UploadId || '';
   }
 
-  async uploadPart(connectionId: string, uploadId: string, bucket: string, key: string, partNumber: number, body: Buffer | Uint8Array | Blob | ReadableStream | undefined): Promise<{ ETag: string }> {
+  async uploadPart(connectionId: string, uploadId: string, bucket: string, key: string, partNumber: number, body: PutObjectCommandInput['Body']): Promise<{ ETag: string }> {
     const client = this.getClient(connectionId);
     if (!client) throw new Error('No client found for connection');
 
@@ -353,10 +363,10 @@ export class S3ClientManager {
     
     return {
       key,
-      size: (response as any).ContentLength || 0,
+      size: 0,
       etag: response.ETag || '',
-      lastModified: (response as any).LastModified || new Date(),
-      storageClass: (response as any).StorageClass || '',
+      lastModified: new Date(),
+      storageClass: '',
     };
   }
 
@@ -384,8 +394,9 @@ export class S3ClientManager {
 
     const response = await client.send(command);
     
+    if (response.ContentLength === undefined) throw new Error('远端未提供文件大小，已停止下载');
     return {
-      ContentLength: response.ContentLength || 0,
+      ContentLength: response.ContentLength,
       ContentType: response.ContentType,
       LastModified: response.LastModified,
       ETag: response.ETag,

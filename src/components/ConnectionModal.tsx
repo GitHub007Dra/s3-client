@@ -1,39 +1,29 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import type { AppDispatch, RootState } from '../renderer/store';
 import type { ConnectionConfig, ConnectionItem } from '../shared/types';
-import { S3Service } from '../renderer/services/modules';
-import { addConnection, updateConnection, setCurrentConnection } from '../renderer/store/slices/connectionsSlice';
-import { setBuckets, setCurrentBucket, setFiles, setCurrentPath } from '../renderer/store/slices/filesSlice';
+import { BucketsService } from '../renderer/services/modules/buckets';
+import { selectConnection } from '../renderer/services/selection';
+import { isUploadingBatch } from '../renderer/services/uploadQueue';
+import { s3 } from '../renderer/services/s3Bridge';
+import { addConnection, updateConnection } from '../renderer/store/slices/connectionsSlice';
 import { ChevronDown, Database, X } from 'lucide-react';
 
 interface ConnectionModalProps {
-  isOpen: boolean;
   onClose: () => void;
   editingItem: ConnectionItem | null;
   parentId: string | null;
-  onConnectionSelect: (connectionId: string) => void;
 }
 
-// 表单默认值
-const DEFAULT_VALUES = {
-  region: 'us-east-1',
-};
-
-const ConnectionModal: React.FC<ConnectionModalProps> = ({ 
-  isOpen, 
-  onClose, 
-  editingItem,
-  parentId,
-  onConnectionSelect 
-}) => {
-  const [connectionName, setConnectionName] = useState('');
-  const [endpoint, setEndpoint] = useState('');
-  const [region, setRegion] = useState('');
-  const [accessKey, setAccessKey] = useState('');
-  const [secretKey, setSecretKey] = useState('');
-  const [sessionToken, setSessionToken] = useState('');
-  const [showAdvanced, setShowAdvanced] = useState(false);
+const ConnectionModal: React.FC<ConnectionModalProps> = ({ onClose, editingItem, parentId }) => {
+  const original = editingItem?.connection;
+  const [connectionName, setConnectionName] = useState(original?.name ?? '');
+  const [endpoint, setEndpoint] = useState(original?.endpoint ?? '');
+  const [region, setRegion] = useState(original?.region ?? '');
+  const [accessKey, setAccessKey] = useState(original?.accessKeyId ?? '');
+  const [secretKey, setSecretKey] = useState(original?.secretAccessKey ?? '');
+  const [sessionToken, setSessionToken] = useState(original?.sessionToken ?? '');
+  const [showAdvanced, setShowAdvanced] = useState(Boolean(original?.region || original?.sessionToken));
   const [testResult, setTestResult] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -41,67 +31,36 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const dispatch = useDispatch<AppDispatch>();
   const existingItems = useSelector((state: RootState) => state.connections.items);
 
-  const isEditing = editingItem?.type === 'connection';
+  const isEditing = Boolean(original);
+  const transfers = useSelector((state: RootState) => state.transfers.tasks);
 
-  // 重置表单当弹窗打开时
-  useEffect(() => {
-    if (isOpen) {
-      if (isEditing && editingItem?.connection) {
-        // 编辑模式：加载现有连接数据
-        const conn = editingItem.connection;
-        setConnectionName(conn.name);
-        setEndpoint(conn.endpoint);
-        setRegion(conn.region || '');
-        setAccessKey(conn.accessKeyId);
-        setSecretKey(conn.secretAccessKey);
-        setSessionToken(conn.sessionToken || '');
-        setShowAdvanced(Boolean(conn.region || conn.sessionToken));
-      } else {
-        // 新建模式：清空表单，使用默认值
-        setConnectionName('');
-        setEndpoint('');
-        setRegion('');
-        setAccessKey('');
-        setSecretKey('');
-        setSessionToken('');
-        setShowAdvanced(false);
-      }
-      setTestResult(null);
+  const readForm = (): ConnectionConfig | null => {
+    if (!connectionName.trim() || !endpoint.trim() || !accessKey.trim() || !secretKey) {
+      setTestResult('✗ 请填写所有必填字段');
+      return null;
     }
-  }, [isOpen, editingItem, isEditing]);
-
-  const getRegionValue = (): string => {
-    // 如果用户填写了，使用用户填写的
-    if (region.trim()) return region.trim();
-    // 否则使用默认值
-    return DEFAULT_VALUES.region;
+    return {
+      ...original,
+      id: original?.id ?? crypto.randomUUID(),
+      name: connectionName.trim(),
+      endpoint: endpoint.trim(),
+      region: region.trim() || 'us-east-1',
+      accessKeyId: accessKey.trim(),
+      secretAccessKey: secretKey,
+      sessionToken: sessionToken || undefined,
+      createdAt: original?.createdAt ?? new Date(),
+      updatedAt: new Date(),
+    };
   };
 
   const handleTestConnection = async () => {
-    if (!connectionName || !endpoint || !accessKey || !secretKey) {
-      setTestResult('✗ 请填写所有必填字段');
-      return;
-    }
-
+    const config = readForm();
+    if (!config) return;
     setIsTesting(true);
     setTestResult(null);
-
-    const config: ConnectionConfig = {
-      id: isEditing ? editingItem!.id : Date.now().toString(),
-      name: connectionName,
-      endpoint,
-      region: getRegionValue(),
-      accessKeyId: accessKey,
-      secretAccessKey: secretKey,
-      sessionToken,
-      createdAt: isEditing ? editingItem!.connection!.createdAt : new Date(),
-      updatedAt: new Date(),
-    };
-
     try {
-      const s3Service = new S3Service(dispatch);
-      const isValid = await s3Service.testConnection(config);
-      setTestResult(isValid ? '✓ 连接成功!' : '✗ 连接失败，请检查配置');
+      await new BucketsService(s3).probe(config);
+      setTestResult('✓ 连接成功!');
     } catch (error) {
       setTestResult('✗ 连接失败: ' + (error instanceof Error ? error.message : '未知错误'));
     } finally {
@@ -110,9 +69,17 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
   };
 
   const handleSave = async () => {
-    if (!connectionName || !endpoint || !accessKey || !secretKey) {
-      setTestResult('✗ 请填写所有必填字段');
-      return;
+    const config = readForm();
+    if (!config) return;
+    if (original) {
+      const tasks = Object.values(transfers).filter(task => task.connectionId === original.id);
+      const active = tasks.some(task => ['pending', 'uploading', 'downloading'].includes(task.status));
+      const changesTarget = original.endpoint !== config.endpoint || original.region !== config.region;
+      const resumable = tasks.some(task => task.status === 'paused' || task.status === 'failed');
+      if (active || isUploadingBatch(original.id) || (changesTarget && resumable)) {
+        setTestResult('✗ 该连接仍有传输任务，请先结束任务或移除未完成的任务。');
+        return;
+      }
     }
 
     // 检查是否已存在同名连接（编辑模式下排除自己）
@@ -129,52 +96,17 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
     }
 
     setIsSaving(true);
-
-    const config: ConnectionConfig = {
-      id: isEditing ? editingItem!.id : Date.now().toString(),
-      name: connectionName,
-      endpoint,
-      region: getRegionValue(),
-      accessKeyId: accessKey,
-      secretAccessKey: secretKey,
-      sessionToken,
-      createdAt: isEditing ? editingItem!.connection!.createdAt : new Date(),
-      updatedAt: new Date(),
-    };
-
+    setTestResult(null);
     try {
-      const s3Service = new S3Service(dispatch);
-      
-      // 先测试连接是否有效
+      const s3Service = new BucketsService(s3);
+      const buckets = await s3Service.probe(config);
       await s3Service.connect(config);
-      const s3Buckets = await s3Service.listBuckets(config.id);
-      
-      // 连接测试通过后才添加到列表
       if (isEditing) {
         dispatch(updateConnection(config));
       } else {
         dispatch(addConnection({ config, parentId }));
-        dispatch(setCurrentConnection(config.id));
-        onConnectionSelect(config.id);
       }
-
-      // 加载存储桶列表
-      if (!s3Buckets || s3Buckets.length === 0) {
-        dispatch(setBuckets([]));
-      } else {
-        const buckets: import('../shared/types').Bucket[] = s3Buckets.map((b, index) => ({
-          id: `${config.id}-${b.name}-${index}`,
-          name: b.name,
-          region: b.region,
-          creationDate: b.creationDate,
-        }));
-        dispatch(setBuckets(buckets));
-      }
-      
-      dispatch(setCurrentBucket(null));
-      dispatch(setFiles([]));
-      dispatch(setCurrentPath(''));
-      
+      await dispatch(selectConnection(config, buckets));
       onClose();
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error);
@@ -184,10 +116,8 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
     }
   };
 
-  if (!isOpen) return null;
-
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay" onClick={isSaving ? undefined : onClose}>
       <div className="modal-content connection-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div className="modal-title-wrapper">
@@ -196,14 +126,14 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
               {isEditing ? '编辑连接' : '添加连接'}
             </h2>
           </div>
-          <button className="modal-close-btn" onClick={onClose}>
+          <button className="modal-close-btn" onClick={isSaving ? undefined : onClose}>
             <X size={20} />
           </button>
         </div>
 
         <div className="modal-body">
-          <div className="connection-form">
-            <div className="form-grid">
+          <div className="connection-form" onChangeCapture={() => setTestResult(null)}>
+            <div className="form-grid" inert={isTesting || isSaving}>
               <div className="form-group">
                 <label className="form-label">连接名称 *</label>
                 <input
@@ -249,7 +179,7 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
               </div>
             </div>
 
-            <div className="form-advanced">
+            <div className="form-advanced" inert={isTesting || isSaving}>
               <button
                 type="button"
                 className={`advanced-toggle ${showAdvanced ? 'expanded' : ''}`}
@@ -281,7 +211,7 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
                       <span className="form-hint">（可选）</span>
                     </label>
                     <input
-                      type="text"
+                      type="password"
                       value={sessionToken}
                       onChange={(e) => setSessionToken(e.target.value)}
                       className="form-input"
@@ -309,7 +239,7 @@ const ConnectionModal: React.FC<ConnectionModalProps> = ({
               <button 
                 className="btn btn-primary"
                 onClick={handleSave}
-                disabled={isSaving}
+                disabled={isSaving || isTesting}
               >
                 {isSaving ? '保存中...' : (isEditing ? '保存修改' : '添加连接')}
               </button>

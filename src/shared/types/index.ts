@@ -193,6 +193,6 @@ export interface UIState {
     visible: boolean;
     x: number;
     y: number;
-    item: any;
+    item: unknown;
   } | null;
 }

@@ -5,9 +5,7 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   base: './',
   plugins: [react()],
-  define: {
-    'process.env.VITE_DEV_SERVER_URL': JSON.stringify(process.env.VITE_DEV_SERVER_URL || ''),
-  },
+  build: { outDir: 'dist/renderer' },
   server: {
     port: 5173,
     hmr: {

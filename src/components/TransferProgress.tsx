@@ -3,7 +3,6 @@ import { useSelector, useDispatch } from 'react-redux';
 import type { RootState, AppDispatch } from '../renderer/store';
 import { S3Service } from '../renderer/services/modules';
 import {
-  removeTransferTask,
   clearCompletedTransfers,
   type TransferTask,
   type TransferType,
@@ -98,7 +97,6 @@ const TransferItem: React.FC<TransferItemProps> = ({
   onCancel,
   onRemove,
 }) => {
-  const isUpload = task.type === 'upload';
   const isActive = task.status === 'uploading' || task.status === 'downloading';
   const isPaused = task.status === 'paused';
   const isCompleted = task.status === 'completed';
@@ -115,23 +113,15 @@ const TransferItem: React.FC<TransferItemProps> = ({
   // 计算进度百分比
   const progressPercent = Math.min(100, Math.max(0, task.progress));
 
-  // 获取状态颜色和图标
-  const getStatusConfig = () => {
-    if (isFailed) return { color: 'error', icon: <AlertCircle size={14} /> };
-    if (isCompleted) return { color: 'success', icon: <CheckCircle2 size={14} /> };
-    if (isPaused) return { color: 'warning', icon: <Pause size={14} /> };
-    if (isCancelled) return { color: 'muted', icon: <X size={14} /> };
-    return { color: 'active', icon: isUpload ? <Upload size={14} /> : <Download size={14} /> };
-  };
-
-  const statusConfig = getStatusConfig();
+  const statusColor = isFailed ? 'error' : isCompleted ? 'success' :
+    isPaused ? 'warning' : isCancelled ? 'muted' : 'active';
 
   return (
     <div className={`transfer-item ${task.status}`}>
       <div className="transfer-item-main">
         {/* 文件图标和名称 */}
         <div className="transfer-item-file">
-          <div className={`transfer-item-icon ${statusConfig.color}`}>
+          <div className={`transfer-item-icon ${statusColor}`}>
             {getFileIcon(task.fileName)}
           </div>
           <div className="transfer-item-info">
@@ -174,8 +164,8 @@ const TransferItem: React.FC<TransferItemProps> = ({
                 style={{ width: `${progressPercent}%` }}
               />
             </div>
-            <span className={`progress-percent ${statusConfig.color}`}>
-              {isCompleted ? 'Done' : `${Math.round(progressPercent)}%`}
+            <span className={`progress-percent ${statusColor}`}>
+              {isCompleted ? '完成' : isCancelled ? '已取消' : isPaused ? '已暂停' : isFailed ? '失败' : `${Math.round(progressPercent)}%`}
             </span>
           </div>
 
@@ -194,7 +184,7 @@ const TransferItem: React.FC<TransferItemProps> = ({
               <button
                 className="action-btn resume"
                 onClick={() => onResume(task.id)}
-                title="继续"
+                title={task.type === 'upload' ? '从头重新上传' : '继续'}
               >
                 <Play size={14} />
               </button>
@@ -247,7 +237,7 @@ const TransferProgress: React.FC = () => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<TransferType | 'all'>('all');
 
-  const { tasks, activeTasks, completedTasks, failedTasks } = useSelector(
+  const { tasks, activeTasks, completedTasks, failedTasks, pausedTasks } = useSelector(
     (state: RootState) => state.transfers
   );
 
@@ -279,63 +269,45 @@ const TransferProgress: React.FC = () => {
   // 是否有活动任务
   const hasActiveTasks = activeTasks.length > 0;
 
-  // 处理操作
-  const handlePause = useCallback((id: string) => {
-    const s3Service = new S3Service(dispatch);
-    s3Service.pauseTransfer(id);
-  }, [dispatch]);
-  
-  const handleResume = useCallback(async (id: string) => {
+  const s3Service = useMemo(() => new S3Service(dispatch), [dispatch]);
+  const handlePause = useCallback((id: string) => s3Service.pauseTransfer(id), [s3Service]);
+
+  const handleResume = useCallback((id: string) => {
     const task = tasks[id];
     if (!task) return;
-    
-    const s3Service = new S3Service(dispatch);
-    
-    // 如果是失败的上传任务，且没有 File 对象（可能应用重启过），需要重新选择文件
-    if (task.type === 'upload' && task.status === 'failed') {
+
+    const resume = async (file?: File) => {
       try {
-        // 尝试从 S3Service 的内存 Map 获取 File 对象
-        const uploadFiles = (S3Service as any).uploadFiles || new Map();
-        const hasFile = uploadFiles.has?.(id);
-        
-        if (!hasFile) {
-          // 没有 File 对象，需要用户重新选择文件
-          const input = document.createElement('input');
-          input.type = 'file';
-          input.onchange = async (e) => {
-            const file = (e.target as HTMLInputElement).files?.[0];
-            if (file) {
-              // 验证文件名和大小是否匹配
-              if (file.name !== task.fileName) {
-                alert(`文件名不匹配！期望: ${task.fileName}, 实际: ${file.name}`);
-                return;
-              }
-              if (file.size !== task.total) {
-                alert(`文件大小不匹配！期望: ${task.total} bytes, 实际: ${file.size} bytes`);
-                return;
-              }
-              // 使用重新选择的文件恢复上传
-              await s3Service.resumeTransfer(task, file);
-            }
-          };
-          input.click();
+        await s3Service.resumeTransfer(task, file);
+      } catch (error) {
+        // 传输服务会将失败原因显示在对应的任务中。
+        if (!(error instanceof Error && error.name === 'AbortError')) {
+          console.error('恢复传输失败', error);
+        }
+      }
+    };
+
+    if (task.type === 'upload' && !s3Service.getUploadFile(id)) {
+      // 暂停和失败的上传都可能来自上一次会话。
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        if (file.name !== task.fileName || file.size !== task.total) {
+          alert(`请选择原文件 ${task.fileName}（${task.total} 字节）`);
           return;
         }
-      } catch (error) {
-        console.error('Failed to resume upload:', error);
-      }
+        void resume(file);
+      };
+      input.click();
+      return;
     }
-    
-    // 正常恢复任务
-    await s3Service.resumeTransfer(task);
-  }, [dispatch, tasks]);
-  
-  const handleCancel = useCallback((id: string) => {
-    const s3Service = new S3Service(dispatch);
-    s3Service.cancelTransfer(id);
-  }, [dispatch]);
-  
-  const handleRemove = useCallback((id: string) => dispatch(removeTransferTask(id)), [dispatch]);
+    void resume();
+  }, [s3Service, tasks]);
+
+  const handleCancel = useCallback((id: string) => s3Service.cancelTransfer(id), [s3Service]);
+  const handleRemove = useCallback((id: string) => s3Service.removeTransfer(id), [s3Service]);
   const handleClearCompleted = useCallback(() => dispatch(clearCompletedTransfers()), [dispatch]);
 
   // 关闭面板
@@ -348,6 +320,12 @@ const TransferProgress: React.FC = () => {
     return null;
   }
 
+  const [count, label] = hasActiveTasks ? [activeTasks.length, '传输中']
+    : failedTasks.length ? [failedTasks.length, '失败']
+    : pausedTasks.length ? [pausedTasks.length, '已暂停']
+    : completedTasks.length ? [completedTasks.length, '已完成']
+    : [taskCount, '传输任务'];
+
   return (
     <>
       {/* 浮动指示器（折叠时显示） */}
@@ -357,17 +335,8 @@ const TransferProgress: React.FC = () => {
           onClick={() => setIsExpanded(true)}
         >
           <div className="indicator-content">
-            {hasActiveTasks ? (
-              <>
-                <span className="indicator-count">{activeTasks.length}</span>
-                <span className="indicator-text">传输中</span>
-              </>
-            ) : (
-              <>
-                <span className="indicator-count">{completedTasks.length}</span>
-                <span className="indicator-text">已完成</span>
-              </>
-            )}
+            <span className="indicator-count">{count}</span>
+            <span className="indicator-text">{label}</span>
           </div>
           {hasActiveTasks && (
             <div className="indicator-progress">
@@ -375,7 +344,7 @@ const TransferProgress: React.FC = () => {
                 className="indicator-progress-bar" 
                 style={{ 
                   width: `${
-                    Object.values(tasks).reduce((acc, t) => acc + t.progress, 0) / taskCount
+                    activeTasks.reduce((acc, id) => acc + tasks[id].progress, 0) / activeTasks.length
                   }%` 
                 }} 
               />

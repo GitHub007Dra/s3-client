@@ -1,9 +1,11 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useLayoutEffect, useReducer, useState, useRef } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import type { RootState, AppDispatch } from '../renderer/store';
 import type { FileItem, Bucket } from '../shared/types';
 import { setFiles, setCurrentPath, setBreadcrumb, setLoading, setError } from '../renderer/store/slices/filesSlice';
 import { S3Service } from '../renderer/services/modules';
+import { snapshotDrop, uploadBatch } from '../renderer/services/uploadQueue';
+import { toDirectoryItems } from '../renderer/services/modules/objects';
 import { Folder, FileText, Download, Share2, Trash2 } from 'lucide-react';
 
 interface FileBrowserProps {
@@ -11,10 +13,68 @@ interface FileBrowserProps {
   connectionId: string | null;
 }
 
+const PAGE_SIZE = 200;
+
 const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
   const dispatch = useDispatch<AppDispatch>();
-  const items = useSelector((state: RootState) => state.files.items);
   const currentPath = useSelector((state: RootState) => state.files.currentPath);
+  // 异步上传等操作完成时，仅刷新此时可见的目录。
+  const [revision, handleRefresh] = useReducer((value: number) => value + 1, 0);
+
+  useLayoutEffect(() => {
+    if (!bucket || !connectionId) return;
+    let active = true;
+    const s3Service = new S3Service(dispatch);
+    dispatch(setLoading(true));
+    dispatch(setError(null));
+    dispatch(setFiles([]));
+    dispatch(setBreadcrumb(currentPath ? currentPath.slice(0, -1).split('/') : []));
+
+    const loadFiles = async () => {
+      try {
+        const objects = await s3Service.listObjects(connectionId, bucket.name, currentPath);
+        if (active) dispatch(setFiles(toDirectoryItems(objects, currentPath)));
+      } catch (err) {
+        if (active) dispatch(setError(err instanceof Error ? err.message : '加载文件失败'));
+      } finally {
+        if (active) dispatch(setLoading(false));
+      }
+    };
+    void loadFiles();
+    return () => { active = false; };
+  }, [bucket, connectionId, currentPath, dispatch, revision]);
+
+  if (!bucket || !connectionId) {
+    return (
+      <div className="file-browser-empty">
+        <div className="empty-icon">📂</div>
+        <p className="text-gray-500">请选择一个存储桶</p>
+      </div>
+    );
+  }
+
+  // 目录变化时重置页码、选择及弹窗，原目录中开始的上传仍可刷新当前视图。
+  return (
+    <DirectoryView
+      key={JSON.stringify([connectionId, bucket.id, currentPath])}
+      bucket={bucket}
+      connectionId={connectionId}
+      currentPath={currentPath}
+      handleRefresh={handleRefresh}
+    />
+  );
+};
+
+interface DirectoryViewProps {
+  bucket: Bucket;
+  connectionId: string;
+  currentPath: string;
+  handleRefresh: () => void;
+}
+
+const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, currentPath, handleRefresh }) => {
+  const dispatch = useDispatch<AppDispatch>();
+  const items = useSelector((state: RootState) => state.files.items);
   const breadcrumb = useSelector((state: RootState) => state.files.breadcrumb);
   const loading = useSelector((state: RootState) => state.files.loading);
   const error = useSelector((state: RootState) => state.files.error);
@@ -27,133 +87,18 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
-  // 加载文件列表
-  useEffect(() => {
-    if (bucket && connectionId) {
-      loadFiles(connectionId, bucket.name, currentPath);
-    }
-  }, [bucket, connectionId, currentPath]);
+  const [requestedPage, setPage] = useState(1);
+  const pageCount = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  const page = Math.min(requestedPage, pageCount);
+  const pageItems = items.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
-  const loadFiles = async (connId: string, bucketName: string, prefix: string) => {
-    dispatch(setLoading(true));
-    dispatch(setError(null));
-    try {
-      const s3Service = new S3Service(dispatch);
-      const s3Objects = await s3Service.listObjects(connId, bucketName, prefix);
-      
-      // 构建面包屑
-      const parts = prefix.split('/').filter(Boolean);
-      dispatch(setBreadcrumb(parts));
-      
-      // 只显示当前路径的直接子项
-      const prefixLen = prefix.length;
-      const seenPaths = new Set<string>();
-      const directItems: FileItem[] = [];
-      
-      s3Objects.forEach(obj => {
-        const key = obj.key;
-        
-        // 跳过当前路径本身
-        if (key === prefix || key === prefix.slice(0, -1)) return;
-        
-        if (prefixLen > 0) {
-          // 非根目录
-          if (!key.startsWith(prefix)) return;
-          
-          const relativePath = key.slice(prefixLen);
-          const parts = relativePath.split('/').filter(Boolean);
-          
-          // 只处理直接子项（路径中只有一个部分）
-          if (parts.length === 1) {
-            // 直接文件或空文件夹标记
-            if (!seenPaths.has(key)) {
-              seenPaths.add(key);
-              directItems.push({
-                name: parts[0],
-                path: key,
-                isFolder: key.endsWith('/'),
-                size: obj.size,
-                lastModified: obj.lastModified,
-              });
-            }
-          } else if (parts.length > 1) {
-            // 子文件夹（路径中有多个部分）
-            const folderName = parts[0];
-            const folderPath = prefix + folderName + '/';
-            if (!seenPaths.has(folderPath)) {
-              seenPaths.add(folderPath);
-              directItems.push({
-                name: folderName,
-                path: folderPath,
-                isFolder: true,
-                size: 0,
-                lastModified: obj.lastModified,
-              });
-            }
-          }
-        } else {
-          // 根目录
-          const parts = key.split('/').filter(Boolean);
-          
-          if (parts.length === 1) {
-            // 根目录下的直接文件或空文件夹标记
-            if (!seenPaths.has(key)) {
-              seenPaths.add(key);
-              directItems.push({
-                name: parts[0],
-                path: key,
-                isFolder: key.endsWith('/'),
-                size: obj.size,
-                lastModified: obj.lastModified,
-              });
-            }
-          } else if (parts.length > 1) {
-            // 根目录下的子文件夹
-            const folderName = parts[0];
-            const folderPath = folderName + '/';
-            if (!seenPaths.has(folderPath)) {
-              seenPaths.add(folderPath);
-              directItems.push({
-                name: folderName,
-                path: folderPath,
-                isFolder: true,
-                size: 0,
-                lastModified: obj.lastModified,
-              });
-            }
-          }
-        }
-      });
-      
-      // 按文件夹在前、文件在后排序
-      directItems.sort((a, b) => {
-        if (a.isFolder && !b.isFolder) return -1;
-        if (!a.isFolder && b.isFolder) return 1;
-        return a.name.localeCompare(b.name);
-      });
-      
-      dispatch(setFiles(directItems));
-    } catch (err) {
-      dispatch(setError(err instanceof Error ? err.message : '加载文件失败'));
-    } finally {
-      dispatch(setLoading(false));
-    }
-  };
-
-  // 处理面包屑导航点击
   const handleBreadcrumbClick = (index: number) => {
-    const parts = currentPath.split('/').filter(Boolean);
-    const newPath = parts.slice(0, index + 1).join('/') + '/';
-    dispatch(setCurrentPath(newPath));
+    const path = index < 0 ? '' : breadcrumb.slice(0, index + 1).join('/') + '/';
+    dispatch(setCurrentPath(path));
   };
 
-  // 处理返回上级
   const handleNavigateUp = () => {
-    const parts = currentPath.split('/').filter(Boolean);
-    parts.pop();
-    // 确保路径以 / 结尾，如果是空路径则返回根目录
-    const newPath = parts.length > 0 ? parts.join('/') + '/' : '';
-    dispatch(setCurrentPath(newPath));
+    handleBreadcrumbClick(breadcrumb.length - 2);
   };
 
   // 处理文件/文件夹点击
@@ -177,13 +122,6 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
       dispatch(setCurrentPath(item.path));
     } else {
       console.log('Double click on file:', item.name);
-    }
-  };
-
-  // 刷新文件列表
-  const handleRefresh = () => {
-    if (bucket && connectionId) {
-      loadFiles(connectionId, bucket.name, currentPath);
     }
   };
 
@@ -217,189 +155,34 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
     e.stopPropagation();
   };
 
-  // 递归读取文件夹内容
-  const readDirectory = (entry: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> => {
-    return new Promise((resolve, reject) => {
-      const reader = entry.createReader();
-      const entries: FileSystemEntry[] = [];
-      
-      const readEntries = () => {
-        reader.readEntries((results) => {
-          if (results.length === 0) {
-            resolve(entries);
-          } else {
-            entries.push(...results);
-            readEntries(); // 继续读取，直到没有更多条目
-          }
-        }, reject);
-      };
-      
-      readEntries();
-    });
-  };
-
-  // 递归获取所有文件
-  const getAllFiles = async (
-    entry: FileSystemEntry,
-    path: string = ''
-  ): Promise<{ file: File; relativePath: string }[]> => {
-    const files: { file: File; relativePath: string }[] = [];
-    
-    if (entry.isFile) {
-      const fileEntry = entry as FileSystemFileEntry;
-      try {
-        const file = await new Promise<File>((resolve, reject) => {
-          fileEntry.file(resolve, reject);
-        });
-        
-        // 验证文件是否可读（尝试读取第一个字节）
-        try {
-          const testChunk = file.slice(0, 1);
-          await testChunk.arrayBuffer();
-        } catch (readErr) {
-          // 文件不可读（如 socket、符号链接等），跳过
-          console.warn(`跳过不可读文件 ${path}${entry.name}:`, readErr);
-          return files;
-        }
-        
-        files.push({ file, relativePath: path + entry.name });
-      } catch (err) {
-        // 跳过无法读取的文件
-        console.warn(`无法读取文件 ${path}${entry.name}:`, err);
-      }
-    } else if (entry.isDirectory) {
-      const dirEntry = entry as FileSystemDirectoryEntry;
-      try {
-        const entries = await readDirectory(dirEntry);
-        
-        for (const childEntry of entries) {
-          const childFiles = await getAllFiles(
-            childEntry,
-            path + entry.name + '/'
-          );
-          files.push(...childFiles);
-        }
-      } catch (err) {
-        console.warn(`无法读取目录 ${path}${entry.name}:`, err);
-      }
+  const upload = async (sources: (File | FileSystemEntry)[], notifySuccess = false) => {
+    if (!sources.length) return;
+    const service = new S3Service(dispatch);
+    const result = await uploadBatch(
+      { connectionId, bucket: bucket.name, prefix: currentPath },
+      sources,
+      service.uploadFile.bind(service),
+    );
+    if (result.succeeded) handleRefresh();
+    if (result.failed) {
+      alert(`上传完成，成功 ${result.succeeded} 个，失败 ${result.failed} 个。\n${result.firstError}`);
+    } else if (notifySuccess && result.succeeded && !result.stopped) {
+      alert(`成功上传 ${result.succeeded} 个文件`);
     }
-    
-    return files;
   };
 
-  // 处理文件放置
-  const handleDrop = async (e: React.DragEvent) => {
+  const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-
-    if (!bucket || !connectionId) return;
-
-    const items = e.dataTransfer.items;
-    if (!items || items.length === 0) return;
-
-    const s3Service = new S3Service(dispatch);
-    const allFiles: { file: File; relativePath: string }[] = [];
-
-    // 遍历所有拖放的条目
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      const entry = item.webkitGetAsEntry?.();
-      
-      if (entry) {
-        const files = await getAllFiles(entry);
-        allFiles.push(...files);
-      }
-    }
-
-    if (allFiles.length === 0) return;
-
-    // 上传所有文件
-    let successCount = 0;
-    let failCount = 0;
-    
-    for (const { file, relativePath } of allFiles) {
-      const key = currentPath + relativePath;
-      try {
-        await s3Service.uploadFile(file, connectionId, bucket.name, key);
-        successCount++;
-      } catch (err) {
-        failCount++;
-        console.error('Upload failed:', err);
-      }
-    }
-
-    // 显示上传结果
-    if (failCount > 0) {
-      alert(`上传完成: ${successCount} 个成功, ${failCount} 个失败`);
-    }
-
-    // 刷新文件列表
-    loadFiles(connectionId, bucket.name, currentPath);
+    void upload(snapshotDrop(e.dataTransfer));
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0 || !bucket || !connectionId) return;
-
-    const s3Service = new S3Service(dispatch);
-    
-    for (const file of Array.from(files)) {
-      const key = currentPath + file.name;
-      try {
-        await s3Service.uploadFile(file, connectionId, bucket.name, key);
-      } catch (err) {
-        console.error('Upload failed:', err);
-        alert(`上传文件 ${file.name} 失败: ${err instanceof Error ? err.message : '未知错误'}`);
-      }
-    }
-    
-    // 刷新文件列表
-    handleRefresh();
-    
-    // 清空 input
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
-  };
-
-  // 处理文件夹上传
-  const handleFolderChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0 || !bucket || !connectionId) return;
-
-    const s3Service = new S3Service(dispatch);
-    let uploadedCount = 0;
-    let failedCount = 0;
-    
-    for (const file of Array.from(files)) {
-      // 获取文件的相对路径
-      const relativePath = file.webkitRelativePath || file.name;
-      const key = currentPath + relativePath;
-      
-      try {
-        await s3Service.uploadFile(file, connectionId, bucket.name, key);
-        uploadedCount++;
-      } catch (err) {
-        console.error('Upload failed:', err);
-        failedCount++;
-      }
-    }
-    
-    // 刷新文件列表
-    handleRefresh();
-    
-    // 显示结果
-    if (failedCount > 0) {
-      alert(`上传完成：成功 ${uploadedCount} 个，失败 ${failedCount} 个`);
-    } else {
-      alert(`上传完成：成功上传 ${uploadedCount} 个文件`);
-    }
-    
-    // 清空 input
-    if (folderInputRef.current) {
-      folderInputRef.current.value = '';
-    }
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.currentTarget.files ?? []);
+    const folder = e.currentTarget.webkitdirectory;
+    e.currentTarget.value = '';
+    void upload(files, folder);
   };
 
   // 新建文件夹
@@ -409,7 +192,7 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
   };
 
   const handleCreateFolder = async () => {
-    if (!newFolderName.trim() || !bucket || !connectionId) return;
+    if (!newFolderName.trim()) return;
 
     const s3Service = new S3Service(dispatch);
     const folderKey = currentPath + newFolderName.trim() + '/';
@@ -427,7 +210,7 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
 
   // 下载文件
   const handleDownload = async (item: FileItem) => {
-    if (!bucket || !connectionId || item.isFolder) return;
+    if (item.isFolder) return;
 
     const s3Service = new S3Service(dispatch);
     
@@ -435,17 +218,15 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
       // 使用带传输任务的方式下载，会在 TransferProgress 面板显示
       await s3Service.downloadFile(connectionId, bucket.name, item.path, item.name);
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
       console.error('Download failed:', err);
-      // 用户取消不提示错误
-      if (err instanceof Error && err.name !== 'AbortError') {
-        alert(`下载失败: ${err instanceof Error ? err.message : '未知错误'}`);
-      }
+      alert(`下载失败: ${err instanceof Error ? err.message : '未知错误'}`);
     }
   };
 
   // 分享文件
   const handleShare = async (item: FileItem) => {
-    if (!bucket || !connectionId || item.isFolder) return;
+    if (item.isFolder) return;
 
     const s3Service = new S3Service(dispatch);
     
@@ -468,8 +249,6 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
 
   // 删除文件/文件夹
   const handleDelete = async (item: FileItem) => {
-    if (!bucket || !connectionId) return;
-
     const confirmMessage = item.isFolder 
       ? `确定要删除文件夹 "${item.name}" 及其所有内容吗？` 
       : `确定要删除文件 "${item.name}" 吗？`;
@@ -484,10 +263,12 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
       } else {
         await s3Service.deleteObject(connectionId, bucket.name, item.path);
       }
-      handleRefresh();
     } catch (err) {
       console.error('Delete failed:', err);
       alert(`删除失败: ${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      // 批量删除可能仅部分成功。
+      handleRefresh();
     }
   };
 
@@ -510,15 +291,6 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
   const formatDate = (date: Date): string => {
     return new Date(date).toLocaleString('zh-CN');
   };
-
-  if (!bucket) {
-    return (
-      <div className="file-browser-empty">
-        <div className="empty-icon">📂</div>
-        <p className="text-gray-500">请选择一个存储桶</p>
-      </div>
-    );
-  }
 
   return (
     <div
@@ -562,10 +334,9 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
           <input
             type="file"
             ref={folderInputRef}
-            onChange={handleFolderChange}
+            onChange={handleFileChange}
             style={{ display: 'none' }}
-            // @ts-ignore - webkitdirectory 是非标准属性
-            webkitdirectory=""
+            {...{ webkitdirectory: '' }}
             multiple
           />
           <button className="toolbar-btn primary" onClick={handleUploadFolderClick} title="上传文件夹">
@@ -610,14 +381,14 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
                 whiteSpace: 'nowrap'
               }}
             >
-              {part}
+              {part || '(未命名)'}
             </span>
           </React.Fragment>
         ))}
       </div>
 
       {/* 文件列表 */}
-      <div className="file-list-container">
+      <div className="file-list-container" key={page}>
         {loading ? (
           <div className="file-loading">
             <div className="loading-spinner"></div>
@@ -643,7 +414,7 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
               </tr>
             </thead>
             <tbody>
-              {items.map((item) => (
+              {pageItems.map((item) => (
                 <tr
                   key={item.path}
                   className={`file-row ${selectedItems.has(item.path) ? 'selected' : ''}`}
@@ -661,7 +432,7 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
                     </div>
                   </td>
                   <td className="col-size">{formatSize(item.size || 0)}</td>
-                  <td className="col-date">{formatDate(item.lastModified || new Date())}</td>
+                  <td className="col-date">{item.lastModified ? formatDate(item.lastModified) : '-'}</td>
                   <td className="col-actions">
                     {!item.isFolder && (
                       <button
@@ -720,8 +491,28 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ bucket, connectionId }) => {
       </div>
 
       {/* 状态栏 */}
-      <div className="file-statusbar">
+      <div className="file-statusbar" style={{ alignItems: 'center' }}>
         <span>共 {items.length} 个项目</span>
+        {pageCount > 1 && (
+          <nav className="toolbar-right" aria-label="文件列表分页" style={{ alignItems: 'center' }}>
+            <button className="toolbar-btn" disabled={page === 1} onClick={() => setPage(page - 1)}>
+              上一页
+            </button>
+            <select
+              className="toolbar-btn"
+              aria-label="跳转到页码"
+              value={page}
+              onChange={event => setPage(Number(event.target.value))}
+            >
+              {Array.from({ length: pageCount }, (_, index) => (
+                <option key={index} value={index + 1}>{index + 1} / {pageCount}</option>
+              ))}
+            </select>
+            <button className="toolbar-btn" disabled={page === pageCount} onClick={() => setPage(page + 1)}>
+              下一页
+            </button>
+          </nav>
+        )}
       </div>
 
       {/* 新建文件夹弹窗 */}

@@ -1,42 +1,40 @@
-import { S3ClientManager } from '../../../shared/s3-client';
+import type { ObjectClient } from '../s3Bridge';
 import type { S3Object, FileItem, PresignedUrl } from '../../../shared/types';
-import type { AppDispatch } from '../../store';
-import { setFiles, setLoading, setError } from '../../store/slices/filesSlice';
 
-/**
- * 对象操作模块
- */
+// 部分兼容服务忽略 Delimiter，仍需按真实 Key 提取直接子项并去重。
+export function toDirectoryItems(objects: S3Object[], prefix: string): FileItem[] {
+  const items = new Map<string, FileItem>();
+  for (const obj of objects) {
+    if (!obj.key.startsWith(prefix) || obj.key === prefix) continue;
+    const relative = obj.key.slice(prefix.length);
+    const slash = relative.indexOf('/');
+    const isFolder = slash !== -1;
+    const name = isFolder ? relative.slice(0, slash) : relative;
+    const path = isFolder ? prefix + name + '/' : obj.key;
+    if (items.has(path)) continue;
+    items.set(path, {
+      name,
+      path,
+      isFolder,
+      size: isFolder ? 0 : obj.size,
+      lastModified: isFolder ? undefined : obj.lastModified,
+    });
+  }
+  return [...items.values()].sort((a, b) =>
+    Number(b.isFolder) - Number(a.isFolder) || a.name.localeCompare(b.name)
+  );
+}
+
 export class ObjectsService {
-  private s3ClientManager: S3ClientManager;
-  private dispatch: AppDispatch;
+  private s3ClientManager: ObjectClient;
 
-  constructor(s3ClientManager: S3ClientManager, dispatch: AppDispatch) {
+  constructor(s3ClientManager: ObjectClient) {
     this.s3ClientManager = s3ClientManager;
-    this.dispatch = dispatch;
   }
 
-  /**
-   * 列出对象
-   */
+  // 由当前浏览视图统一更新 Redux，防止较早的请求覆盖新目录。
   async listObjects(connectionId: string, bucket: string, prefix?: string): Promise<S3Object[]> {
-    try {
-      this.dispatch(setLoading(true));
-      const objects = await this.s3ClientManager.listObjects(connectionId, bucket, prefix);
-      const fileItems: FileItem[] = objects.map(obj => ({
-        name: obj.key.split('/').pop() || obj.key,
-        path: obj.key,
-        isFolder: obj.key.endsWith('/'),
-        size: obj.size,
-        lastModified: obj.lastModified,
-      }));
-      this.dispatch(setFiles(fileItems));
-      this.dispatch(setLoading(false));
-      return objects;
-    } catch (error) {
-      this.dispatch(setError('Failed to list objects'));
-      this.dispatch(setLoading(false));
-      throw error;
-    }
+    return this.s3ClientManager.listObjects(connectionId, bucket, prefix, '/');
   }
 
   /**
@@ -57,42 +55,15 @@ export class ObjectsService {
    * 删除对象
    */
   async deleteObject(connectionId: string, bucket: string, key: string): Promise<void> {
-    try {
-      await this.s3ClientManager.deleteObject(connectionId, bucket, key);
-    } catch (error) {
-      console.error('Delete object failed:', error);
-      throw error;
-    }
+    await this.s3ClientManager.deleteObject(connectionId, bucket, key);
   }
 
-  /**
-   * 删除文件夹（递归删除所有对象）
-   */
   async deleteFolder(connectionId: string, bucket: string, prefix: string): Promise<void> {
-    try {
-      // 1. 列出该文件夹下的所有对象
-      const objects = await this.s3ClientManager.listObjects(connectionId, bucket, prefix);
-      
-      // 2. 删除所有对象
-      for (const obj of objects) {
-        await this.s3ClientManager.deleteObject(connectionId, bucket, obj.key);
-      }
-    } catch (error) {
-      console.error('Delete folder failed:', error);
-      throw error;
-    }
+    await this.s3ClientManager.deleteFolder(connectionId, bucket, prefix);
   }
 
-  /**
-   * 创建文件夹（S3中创建以/结尾的空对象）
-   */
   async createFolder(connectionId: string, bucket: string, key: string): Promise<void> {
-    try {
-      await this.s3ClientManager.putObject(connectionId, bucket, key, new Uint8Array(0));
-    } catch (error) {
-      console.error('Create folder failed:', error);
-      throw error;
-    }
+    await this.s3ClientManager.putObject(connectionId, bucket, key, new Uint8Array(0));
   }
 
   /**

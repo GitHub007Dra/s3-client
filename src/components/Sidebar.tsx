@@ -3,14 +3,12 @@ import { useSelector, useDispatch } from 'react-redux';
 import type { RootState, AppDispatch } from '../renderer/store';
 import type { ConnectionItem, Bucket } from '../shared/types';
 import {
-  setCurrentConnection,
   addFolder,
-  deleteItem,
   updateFolder,
   moveItem
 } from '../renderer/store/slices/connectionsSlice';
-import { setCurrentBucket, setFiles, setCurrentPath, setBuckets } from '../renderer/store/slices/filesSlice';
-import { S3Service } from '../renderer/services/modules';
+import { setCurrentBucket, setCurrentPath } from '../renderer/store/slices/filesSlice';
+import { selectConnection, removeConnectionItem } from '../renderer/services/selection';
 import { 
   HardDrive, 
   ChevronRight, 
@@ -26,8 +24,6 @@ import {
 interface SidebarProps {
   onAddConnection: (parentId: string | null) => void;
   onEditConnection: (item: ConnectionItem) => void;
-  onConnectionSelect: (connectionId: string) => void;
-  onBucketSelect: (bucket: Bucket) => void;
 }
 
 // 右键菜单类型
@@ -47,9 +43,7 @@ interface RenamingState {
 
 const Sidebar: React.FC<SidebarProps> = ({ 
   onAddConnection,
-  onEditConnection,
-  onConnectionSelect,
-  onBucketSelect 
+  onEditConnection
 }) => {
   const dispatch = useDispatch<AppDispatch>();
   const items = useSelector((state: RootState) => state.connections.items);
@@ -57,8 +51,8 @@ const Sidebar: React.FC<SidebarProps> = ({
   const buckets = useSelector((state: RootState) => state.files.buckets);
   const currentBucket = useSelector((state: RootState) => state.files.currentBucket);
   
-  const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const isLoading = useSelector((state: RootState) => state.connections.loading);
+  const errorMessage = useSelector((state: RootState) => state.connections.error);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
   const [contextMenu, setContextMenu] = useState<ContextMenuState>({
     visible: false,
@@ -106,51 +100,15 @@ const Sidebar: React.FC<SidebarProps> = ({
     });
   };
 
-  // 选择连接
-  const handleSelectConnection = async (item: ConnectionItem) => {
-    if (!item.connection || currentConnectionId === item.id) return;
-    
-    setIsLoading(true);
-    setErrorMessage(null);
-    
-    dispatch(setCurrentConnection(item.id));
-    onConnectionSelect(item.id);
-    
-    try {
-      const s3Service = new S3Service(dispatch);
-      await s3Service.connect(item.connection);
-      const s3Buckets = await s3Service.listBuckets(item.id);
-      
-      if (!s3Buckets || s3Buckets.length === 0) {
-        dispatch(setBuckets([]));
-      } else {
-        const buckets: Bucket[] = s3Buckets.map((b, index) => ({
-          id: `${item.id}-${b.name}-${index}`,
-          name: b.name,
-          region: b.region,
-          creationDate: b.creationDate,
-        }));
-        dispatch(setBuckets(buckets));
-      }
-      
-      dispatch(setCurrentBucket(null));
-      dispatch(setFiles([]));
-      dispatch(setCurrentPath(''));
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      setErrorMessage('连接失败: ' + errorMsg);
-      dispatch(setBuckets([]));
-    } finally {
-      setIsLoading(false);
-    }
+  const handleSelectConnection = (item: ConnectionItem) => {
+    if (!item.connection || (currentConnectionId === item.id && !errorMessage)) return;
+    void dispatch(selectConnection(item.connection));
   };
 
   // 选择存储桶
   const handleSelectBucket = (bucket: Bucket) => {
     dispatch(setCurrentBucket(bucket));
     dispatch(setCurrentPath(''));
-    dispatch(setFiles([]));
-    onBucketSelect(bucket);
   };
 
   // 显示右键菜单
@@ -228,7 +186,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     if (contextMenu.targetId) {
       const item = items.find(i => i.id === contextMenu.targetId);
       if (item && confirm(`确定要删除"${item.name}"吗？${item.type === 'folder' ? '目录内的所有内容也将被删除。' : ''}`)) {
-        dispatch(deleteItem(contextMenu.targetId));
+        dispatch(removeConnectionItem(contextMenu.targetId));
       }
     }
     hideContextMenu();

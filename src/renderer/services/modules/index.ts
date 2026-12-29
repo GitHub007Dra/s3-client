@@ -5,16 +5,14 @@ export { UploadsService } from './uploads';
 export { DownloadsService } from './downloads';
 export { ConnectionsService } from './connections';
 
-import { S3ClientManager } from '../../../shared/s3-client';
-import type { ConnectionConfig, S3Bucket, S3Object, PresignedUrl, FileItem, TransferTask } from '../../../shared/types';
+import { s3 } from '../s3Bridge';
+import type { ConnectionConfig, S3Bucket, S3Object, PresignedUrl, TransferTask } from '../../../shared/types';
 import type { AppDispatch } from '../../store';
 import {
-  pauseTransferTask,
+  removeTransferTask,
   cancelTransferTask,
   resumeTransferTask,
-  updateTransferTask,
 } from '../../store/slices/transfersSlice';
-import { StorageService } from '../storageService';
 import { BucketsService } from './buckets';
 import { ObjectsService } from './objects';
 import { UploadsService } from './uploads';
@@ -35,13 +33,12 @@ export class S3Service {
 
   constructor(dispatch: AppDispatch) {
     this.dispatch = dispatch;
-    const s3ClientManager = S3ClientManager.getInstance();
 
     // 初始化所有子服务
-    this.bucketsService = new BucketsService(s3ClientManager, dispatch);
-    this.objectsService = new ObjectsService(s3ClientManager, dispatch);
-    this.uploadsService = new UploadsService(s3ClientManager, dispatch);
-    this.downloadsService = new DownloadsService(s3ClientManager, dispatch);
+    this.bucketsService = new BucketsService(s3);
+    this.objectsService = new ObjectsService(s3);
+    this.uploadsService = new UploadsService(s3, dispatch);
+    this.downloadsService = new DownloadsService(s3, dispatch);
     this.connectionsService = new ConnectionsService(this.bucketsService, dispatch);
   }
 
@@ -140,7 +137,7 @@ export class S3Service {
     // 暂停上传或下载
     this.uploadsService.pauseUpload(taskId);
     this.downloadsService.pauseDownload(taskId);
-    this.dispatch(pauseTransferTask(taskId));
+    // 等写入流或上传真正暂停后再显示“继续”，防止同一任务同时启动两次。
   }
 
   /**
@@ -151,44 +148,23 @@ export class S3Service {
     this.uploadsService.cancelUpload(taskId);
     this.downloadsService.cancelDownload(taskId);
     this.dispatch(cancelTransferTask(taskId));
-    // 从 storage 中移除
-    StorageService.removeTransferTask(taskId);
   }
 
-  /**
-   * 恢复传输任务（支持断点续传）
-   */
+  removeTransfer(taskId: string): void {
+    this.uploadsService.cancelUpload(taskId);
+    this.downloadsService.cancelDownload(taskId);
+    this.dispatch(removeTransferTask(taskId));
+  }
+
   async resumeTransfer(task: TransferTask, file?: File, fileHandle?: FileSystemFileHandle): Promise<void> {
-    // 更新状态为恢复中
-    this.dispatch(resumeTransferTask(task.id));
-
-    try {
-      if (task.type === 'upload') {
-        // 从内存 Map 获取 File 对象，或直接使用传入的 file
-        const uploadFile = file || this.uploadsService.getUploadFile(task.id);
-        if (!uploadFile) {
-          throw new Error('Upload resume requires file');
-        }
-
-        // 当前上传实现无法复用旧 uploadId，但继续使用原任务 ID，避免恢复时出现重复任务。
-        await this.uploadsService.restartUpload(task, uploadFile);
-      } else if (task.type === 'download') {
-        // 使用断点续传恢复下载
-        await this.downloadsService.resumeDownload(task, fileHandle);
-      }
-    } catch (error: any) {
-      if (error.name === 'AbortError') {
-        // 暂停
-        console.log('Transfer paused:', task.id);
-      } else {
-        console.error('Resume transfer failed:', error);
-        // 保存失败状态
-        this.dispatch(updateTransferTask({
-          id: task.id,
-          status: 'failed',
-          error: error instanceof Error ? error.message : 'Resume failed',
-        }));
-      }
+    if (task.status !== 'failed' && task.status !== 'paused') return;
+    if (task.type === 'upload') {
+      const source = file ?? this.uploadsService.getUploadFile(task.id);
+      if (!source) throw new Error('请选择原始文件以重新上传');
+      await this.uploadsService.restartUpload(task, source);
+    } else {
+      this.dispatch(resumeTransferTask(task.id));
+      await this.downloadsService.resumeDownload(task, fileHandle);
     }
   }
 }

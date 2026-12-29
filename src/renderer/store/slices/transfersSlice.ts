@@ -1,57 +1,7 @@
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 
-// 传输任务类型
-export type TransferType = 'upload' | 'download';
-export type TransferStatus = 
-  | 'pending' 
-  | 'uploading' 
-  | 'downloading' 
-  | 'paused' 
-  | 'completed' 
-  | 'failed' 
-  | 'cancelled';
-
-// 传输块信息（用于断点续传）
-export interface TransferChunk {
-  partNumber: number;
-  etag?: string;
-  size: number;
-  transferred: number;
-  status: 'pending' | 'transferring' | 'completed' | 'failed';
-}
-
-// 传输任务接口
-export interface TransferTask {
-  id: string;
-  type: TransferType;
-  fileName: string;
-  file?: File; // 上传时有文件对象
-  key: string; // S3 中的路径
-  bucket: string;
-  connectionId: string;
-  status: TransferStatus;
-  progress: number; // 0-100
-  speed: number; // bytes per second
-  transferred: number; // 已传输字节数
-  total: number; // 总字节数
-  chunks: TransferChunk[]; // 分片信息
-  resumable: boolean; // 是否支持断点续传
-  uploadId?: string; // S3 分片上传 ID
-  localPath?: string; // 下载时本地保存路径
-  resumedFrom?: number; // 断点续传的起始位置
-  error?: string; // 错误信息
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-// 传输状态接口
-export interface TransfersState {
-  tasks: Record<string, TransferTask>;
-  activeTasks: string[];
-  completedTasks: string[];
-  failedTasks: string[];
-  pausedTasks: string[];
-}
+import type { TransferTask, TransferChunk, TransfersState } from '../../../shared/types';
+export type { TransferType, TransferStatus, TransferTask, TransferChunk, TransfersState } from '../../../shared/types';
 
 const initialState: TransfersState = {
   tasks: {},
@@ -130,6 +80,7 @@ const transfersSlice = createSlice({
       const task = state.tasks[id];
       if (task && (task.status === 'uploading' || task.status === 'downloading')) {
         task.status = 'paused';
+        task.speed = 0;
         task.updatedAt = new Date();
         state.activeTasks = state.activeTasks.filter((tid) => tid !== id);
         if (!state.pausedTasks.includes(id)) {
@@ -160,6 +111,7 @@ const transfersSlice = createSlice({
       const task = state.tasks[id];
       if (task) {
         task.status = 'cancelled';
+        task.error = undefined;
         task.speed = 0;
         task.updatedAt = new Date();
         removeTaskFromStatusLists(state, id);
@@ -170,10 +122,7 @@ const transfersSlice = createSlice({
     removeTransferTask: (state, action: PayloadAction<string>) => {
       const id = action.payload;
       delete state.tasks[id];
-      state.activeTasks = state.activeTasks.filter((tid) => tid !== id);
-      state.pausedTasks = state.pausedTasks.filter((tid) => tid !== id);
-      state.completedTasks = state.completedTasks.filter((tid) => tid !== id);
-      state.failedTasks = state.failedTasks.filter((tid) => tid !== id);
+      removeTaskFromStatusLists(state, id);
     },
 
     // 清除已完成的任务

@@ -1,22 +1,43 @@
-const { app, BrowserWindow } = require('electron');
-const path = require('path');
+import { app, BrowserWindow, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { registerS3 } from './s3Ipc';
+import { CredentialVault, verifySender } from './credentials';
 
-let mainWindow: typeof BrowserWindow.prototype | null = null;
+let mainWindow: BrowserWindow | null = null;
+const iconPath = join(__dirname, '..', '..', 'build', 'icon.png');
+const devServer = !app.isPackaged && process.env.VITE_DEV_SERVER_URL;
+const entryURL = devServer
+  ? 'http://localhost:5173/'
+  : pathToFileURL(join(__dirname, '..', 'renderer', 'index.html')).href;
 
-function getIndexHtmlPath(): string {
-  // 在开发模式下，使用 Vite 开发服务器
-  if (process.env.VITE_DEV_SERVER_URL) {
-    return process.env.VITE_DEV_SERVER_URL;
-  }
-  
-  // 在打包模式下，从 asar 内部加载
-  return path.join(__dirname, '..', '..', 'dist', 'index.html');
+function assertTrustedSender(event: IpcMainInvokeEvent) {
+  verifySender(event, mainWindow?.webContents, entryURL);
+}
+
+function registerCredentials() {
+  const filename = devServer ? 'connections.dev.enc' : 'connections.enc';
+  const vault = new CredentialVault(join(app.getPath('userData'), filename), safeStorage);
+  ipcMain.handle('credentials:load', event => {
+    assertTrustedSender(event);
+    try {
+      return vault.load();
+    } catch {
+      // 不将包含本地路径或配置片段的错误传递给渲染进程。
+      throw new Error('Unable to load encrypted connections');
+    }
+  });
+  ipcMain.handle('credentials:save', (event, data: string) => {
+    assertTrustedSender(event);
+    try {
+      vault.save(data);
+    } catch {
+      throw new Error('Unable to save encrypted connections');
+    }
+  });
 }
 
 function createWindow() {
-  // 获取图标路径
-  const iconPath = path.join(__dirname, '..', '..', 'build', 'icon.png');
-  
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -25,44 +46,33 @@ function createWindow() {
     useContentSize: true,
     icon: iconPath,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
-  const indexPath = getIndexHtmlPath();
-  console.log('Loading index.html from:', indexPath);
-  
-  if (process.env.VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(indexPath);
-  } else {
-    mainWindow.loadFile(indexPath);
-  }
-
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, target) => {
+    if (target !== entryURL) event.preventDefault();
+  });
+  void mainWindow.loadURL(entryURL);
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
 app.whenReady().then(() => {
-  // 设置应用Dock图标（macOS）
-  if (process.platform === 'darwin') {
-    const iconPath = path.join(__dirname, '..', '..', 'build', 'icon.png');
-    app.dock.setIcon(iconPath);
-  }
-  
+  if (process.platform === 'darwin') app.dock?.setIcon(iconPath);
+  registerCredentials();
+  registerS3(assertTrustedSender);
   createWindow();
-
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
+  if (process.platform !== 'darwin') app.quit();
 });

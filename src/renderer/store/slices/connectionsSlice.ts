@@ -1,7 +1,6 @@
 import { createSlice } from '@reduxjs/toolkit';
 import type { PayloadAction } from '@reduxjs/toolkit';
 import type { ConnectionItem, ConnectionConfig } from '../../../shared/types';
-import { StorageService } from '../../services/storageService';
 
 interface ConnectionState {
   items: ConnectionItem[];
@@ -11,7 +10,7 @@ interface ConnectionState {
 }
 
 const initialState: ConnectionState = {
-  items: StorageService.loadConnections(),
+  items: [],
   currentConnectionId: null,
   loading: false,
   error: null,
@@ -23,7 +22,6 @@ const connectionsSlice = createSlice({
   reducers: {
     setItems: (state, action: PayloadAction<ConnectionItem[]>) => {
       state.items = action.payload;
-      StorageService.saveConnections(action.payload);
     },
     // 添加目录
     addFolder: (state, action: PayloadAction<{ name: string; parentId: string | null }>) => {
@@ -36,7 +34,6 @@ const connectionsSlice = createSlice({
         updatedAt: new Date(),
       };
       state.items.push(newFolder);
-      StorageService.saveConnections(state.items);
     },
     // 添加连接
     addConnection: (state, action: PayloadAction<{ config: ConnectionConfig; parentId: string | null }>) => {
@@ -50,7 +47,6 @@ const connectionsSlice = createSlice({
         connection: action.payload.config,
       };
       state.items.push(newItem);
-      StorageService.saveConnections(state.items);
     },
     // 更新目录
     updateFolder: (state, action: PayloadAction<{ id: string; name: string }>) => {
@@ -58,7 +54,6 @@ const connectionsSlice = createSlice({
       if (index !== -1) {
         state.items[index].name = action.payload.name;
         state.items[index].updatedAt = new Date();
-        StorageService.saveConnections(state.items);
       }
     },
     // 更新连接
@@ -68,7 +63,6 @@ const connectionsSlice = createSlice({
         state.items[index].name = action.payload.name;
         state.items[index].connection = action.payload;
         state.items[index].updatedAt = new Date();
-        StorageService.saveConnections(state.items);
       }
     },
     // 删除项目（目录或连接）
@@ -83,10 +77,9 @@ const connectionsSlice = createSlice({
       
       deleteRecursively(action.payload);
       
-      if (state.currentConnectionId === action.payload) {
+      if (!state.items.some(item => item.id === state.currentConnectionId)) {
         state.currentConnectionId = null;
       }
-      StorageService.saveConnections(state.items);
     },
     // 移动项目
     moveItem: (state, action: PayloadAction<{ id: string; parentId: string | null }>) => {
@@ -103,7 +96,6 @@ const connectionsSlice = createSlice({
         
         state.items[index].parentId = action.payload.parentId;
         state.items[index].updatedAt = new Date();
-        StorageService.saveConnections(state.items);
       }
     },
     setCurrentConnection: (state, action: PayloadAction<string | null>) => {
