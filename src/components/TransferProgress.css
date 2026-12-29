@@ -55,7 +55,8 @@
 .indicator-content {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
 }
 
 .indicator-icon {
@@ -104,6 +105,7 @@
 }
 
 .indicator-progress-bar {
+  display: block;
   height: 100%;
   background: linear-gradient(90deg, var(--transfer-primary), var(--transfer-primary-hover));
   border-radius: 2px;
@@ -288,45 +290,38 @@
 }
 
 .transfer-tab.active {
-  background: var(--transfer-success);
-  border-color: var(--transfer-success-strong);
+  background: light-dark(#087e77, #0f766e);
   color: white;
-  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.8);
 }
 
-.transfer-tab svg,
-.transfer-tab-icon {
+.transfer-tab:focus-visible,
+.transfer-more:focus-visible {
+  outline: 2px solid var(--transfer-primary);
+  outline-offset: 2px;
+}
+
+.transfer-tab svg {
   width: 14px;
   height: 14px;
   flex: 0 0 14px;
 }
 
-.tab-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  background: rgba(255, 255, 255, 0.2);
-  padding: 0 6px;
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 1;
-}
-
+.tab-count,
 .tab-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 18px;
   height: 18px;
-  background: var(--transfer-warning);
-  color: white;
-  padding: 0 5px;
+  background: var(--bg-tertiary);
+  padding: 0 6px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
-  font-weight: 600;
+}
+
+.transfer-tab.active :is(.tab-count, .tab-badge) {
+  background: rgba(255, 255, 255, 0.2);
 }
 
 /* ============================================
@@ -338,6 +333,46 @@
   overflow-y: auto;
   padding: 12px;
   background: var(--bg-primary);
+}
+
+.transfer-scanning,
+.transfer-more {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.transfer-more {
+  width: 100%;
+  justify-content: center;
+  color: var(--transfer-primary);
+  margin-bottom: 8px;
+  border-radius: 8px;
+}
+
+.transfer-more:hover {
+  background: var(--bg-secondary);
+}
+
+.transfer-item.waiting {
+  padding-block: 8px;
+  background: var(--bg-primary);
+  animation: none;
+}
+
+.transfer-item.waiting .transfer-item-icon {
+  height: 28px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.waiting-label,
+.stat-item.waiting {
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 .transfer-list::-webkit-scrollbar {
@@ -494,10 +529,61 @@
   margin-bottom: 4px;
 }
 
+.upload-name {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  margin-bottom: 4px;
+}
+
+.waiting .upload-name,
+.upload-name .transfer-item-filename {
+  margin-bottom: 0;
+}
+
+.upload-folder {
+  max-width: 42%;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.transfer-open {
+  text-align: left;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.transfer-open .transfer-item-filename {
+  color: light-dark(#047468, #5eead4);
+  text-underline-offset: 3px;
+}
+
+.transfer-open:is(:hover, :focus-visible) .transfer-item-filename {
+  text-decoration: underline;
+}
+
+.transfer-open:disabled,
+.transfer-item-actions .transfer-reveal:disabled {
+  cursor: progress;
+}
+
+.transfer-open:focus-visible,
+.transfer-item-actions button:focus-visible,
+.transfer-floating-indicator:focus-visible {
+  outline: 2px solid var(--transfer-primary);
+  outline-offset: 2px;
+}
+
 .transfer-item-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-secondary);
 }
@@ -586,6 +672,14 @@
   gap: 8px;
 }
 
+.transfer-item-actions button {
+  padding: 0;
+}
+
+.transfer-item-actions svg {
+  margin: auto;
+}
+
 .action-btn {
   width: 28px;
   height: 28px;
@@ -603,6 +697,15 @@
 .action-btn:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.transfer-item-actions .transfer-reveal {
+  padding: 0;
+  color: light-dark(#047468, #5eead4);
+}
+
+.transfer-reveal svg {
+  margin: auto;
 }
 
 .action-btn.pause:hover {
@@ -632,7 +735,10 @@
   border-radius: 6px;
   font-size: 11px;
   color: var(--transfer-error);
+  overflow-wrap: anywhere;
 }
+
+.transfer-item-error svg { flex-shrink: 0; }
 
 /* ============================================
    面板底部
@@ -753,4 +859,12 @@
 .transfer-item.completed .progress-bar::after,
 .transfer-item.failed .progress-bar::after {
   display: none;
+}
+
+.transfer-item:is(.pending, .skipped) .transfer-item-progress {
+  justify-content: flex-end;
+}
+.transfer-item.pending {
+  background: var(--bg-primary);
+  animation: none;
 }

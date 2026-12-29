@@ -1,6 +1,6 @@
 {
   "appId": "com.s3-client.app",
-  "productName": "S3 Client",
+  "productName": "S3client",
   "directories": {
     "output": "dist",
     "buildResources": "build"
@@ -41,7 +41,7 @@
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
-    "shortcutName": "S3 Client"
+    "shortcutName": "S3client"
   },
   "linux": {
     "target": [

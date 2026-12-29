@@ -546,6 +546,7 @@
 }
 
 .file-list-container {
+  container-type: inline-size;
   flex: 1;
   overflow-y: auto;
   min-width: 0;
@@ -640,8 +641,8 @@
 /* 表格列宽定义 - 确保对齐 */
 .file-table th.col-name,
 .file-table td.col-name {
-  width: 45%;
-  min-width: 200px;
+  width: auto;
+  min-width: 120px;
 }
 
 .file-table th.col-size,
@@ -658,11 +659,9 @@
   text-align: left;
 }
 
-.file-table th.col-actions,
-.file-table td.col-actions {
-  width: 15%;
-  min-width: 120px;
-  text-align: left;
+@container (max-width: 645px) {
+  .file-table .col-date { display: none; }
+  .file-table :is(td, th).col-size { width: 90px; padding-inline: 6px; }
 }
 
 .file-row {
@@ -737,20 +736,6 @@ td.col-actions {
   vertical-align: middle;
 }
 
-td.col-actions .action-btn-wrapper {
-  display: flex;
-  flex-direction: row;
-  gap: 4px;
-  align-items: center;
-  opacity: 1 !important;
-  visibility: visible !important;
-  white-space: nowrap;
-  flex-wrap: nowrap;
-  align-items: center;
-  justify-content: flex-start;
-  overflow: visible;
-}
-
 /* 确保表格布局一致 */
 .file-table {
   table-layout: fixed;
@@ -782,73 +767,6 @@ td.col-actions .action-btn-wrapper {
 
 .action-btn:hover {
   background-color: #e0e0e0;
-}
-
-/* 统一下载、分享、删除按钮样式 - 使用更具体的选择器覆盖TransferProgress.css */
-.file-table td.col-actions .action-btn {
-  width: auto !important;
-  height: auto !important;
-  padding: 4px 8px !important;
-  font-size: 12px !important;
-  border: none !important;
-  border-radius: 4px !important;
-  background-color: transparent !important;
-  color: var(--text-secondary) !important;
-  cursor: pointer;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  transition: all 0.15s ease;
-  margin-right: 2px;
-  white-space: nowrap;
-}
-
-/* 图标按钮样式 */
-.file-table td.col-actions .action-btn.icon-only {
-  padding: 4px 6px !important;
-  border-radius: 4px;
-}
-
-.file-table td.col-actions .action-btn:hover {
-  background-color: var(--bg-hover) !important;
-  color: var(--text-primary) !important;
-}
-
-.file-table td.col-actions .action-btn.delete {
-  color: var(--accent-red) !important;
-}
-
-.file-table td.col-actions .action-btn.delete:hover {
-  background-color: rgba(244, 63, 94, 0.1) !important;
-}
-
-.file-table td.col-actions .action-btn.download-btn,
-.file-table td.col-actions .action-btn.share-btn {
-  color: var(--text-secondary) !important;
-}
-
-.file-table td.col-actions .action-btn.download-btn:hover,
-.file-table td.col-actions .action-btn.share-btn:hover {
-  background-color: var(--bg-hover) !important;
-  color: var(--text-primary) !important;
-}
-
-/* 暗色模式下的按钮样式 */
-[data-theme="dark"] .file-table td.col-actions .action-btn {
-  color: var(--text-secondary) !important;
-}
-
-[data-theme="dark"] .file-table td.col-actions .action-btn:hover {
-  background-color: var(--bg-hover) !important;
-  color: var(--text-primary) !important;
-}
-
-[data-theme="dark"] .file-table td.col-actions .action-btn.delete {
-  color: var(--accent-red) !important;
-}
-
-[data-theme="dark"] .file-table td.col-actions .action-btn.delete:hover {
-  background-color: rgba(244, 63, 94, 0.2) !important;
 }
 
 .file-statusbar {

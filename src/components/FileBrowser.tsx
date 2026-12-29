@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useReducer, useState, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useReducer, useState, useRef } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import type { RootState, AppDispatch } from '../renderer/store';
 import type { FileItem, Bucket } from '../shared/types';
@@ -6,7 +6,11 @@ import { setFiles, setCurrentPath, setBreadcrumb, setLoading, setError } from '.
 import { S3Service } from '../renderer/services/modules';
 import { snapshotDrop, uploadBatch } from '../renderer/services/uploadQueue';
 import { toDirectoryItems } from '../renderer/services/modules/objects';
-import { Folder, FileText, Download, Share2, Trash2 } from 'lucide-react';
+import { runFileBatch, type BatchProgress } from '../renderer/services/fileBatch';
+import { DeleteDialog, BatchNotice, ScanDialog, type OperationNotice } from './BatchActions';
+import MoveDialog from './MoveDialog';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import { Folder, FileText, Download, Share2, Trash2, FolderInput, FolderDown, Ellipsis } from 'lucide-react';
 
 interface FileBrowserProps {
   bucket: Bucket | null;
@@ -79,6 +83,14 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
   const loading = useSelector((state: RootState) => state.files.loading);
   const error = useSelector((state: RootState) => state.files.error);
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  const anchorPath = useRef<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<{ kind: 'move' | 'delete'; items: FileItem[] } | null>(null);
+  const [progress, setProgress] = useState<BatchProgress | null>(null);
+  const [result, setResult] = useState<OperationNotice | null>(null);
+  const [scan, setScan] = useState<BatchProgress | null>(null);
+  const scanning = useRef<AbortController | null>(null);
+  useEffect(() => () => scanning.current?.abort(), []);
+  const executing = useRef(false);
   const [showNewFolderModal, setShowNewFolderModal] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [shareUrl, setShareUrl] = useState<string | null>(null);
@@ -101,27 +113,84 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
     handleBreadcrumbClick(breadcrumb.length - 2);
   };
 
-  // 处理文件/文件夹点击
-  const handleItemClick = (item: FileItem) => {
-    if (item.isFolder) {
-      dispatch(setCurrentPath(item.path));
-    } else {
-      const newSelected = new Set(selectedItems);
-      if (newSelected.has(item.path)) {
-        newSelected.delete(item.path);
-      } else {
-        newSelected.add(item.path);
-      }
-      setSelectedItems(newSelected);
+  // 刷新时列表会暂时为空，加载完成后只保留当前目录中仍存在的完整路径。
+  const selected = useMemo(() => selectedItems.size
+    ? items.filter(item => selectedItems.has(item.path))
+    : [], [items, selectedItems]);
+  if (!loading && selectedItems.size > selected.length) {
+    setSelectedItems(new Set(selected.map(item => item.path)));
+  }
+  const selecting = selected.length > 0;
+  const selectedFolders = selected.filter(item => item.isFolder).length;
+  const pageSelectedCount = pageItems.filter(item => selectedItems.has(item.path)).length;
+  const pageSelected = pageSelectedCount > 0 && pageSelectedCount === pageItems.length;
+  const pageAction = pageSelected ? '取消本页全选' : '全选本页';
+
+  const clearSelection = () => {
+    anchorPath.current = null;
+    setSelectedItems(new Set());
+  };
+
+  const execute = async (action: { kind: 'move'; target: string } | { kind: 'delete' }) => {
+    if (!pendingAction || pendingAction.kind !== action.kind || executing.current) return;
+    executing.current = true;
+    setResult(null);
+    try {
+      const outcome = await runFileBatch(
+        new S3Service(dispatch), { connectionId, bucket: bucket.name, prefix: currentPath },
+        { ...action, items: pendingAction.items }, setProgress,
+      );
+      anchorPath.current = null;
+      setSelectedItems(new Set(outcome.issues.map(issue => issue.path)));
+      setResult(outcome);
+    } catch (reason) {
+      alert(reason instanceof Error ? reason.message : '请刷新后重新选择项目');
+    } finally {
+      executing.current = false;
+      setProgress(null);
+      setPendingAction(null);
+      handleRefresh();
     }
   };
 
-  // 处理文件/文件夹双击
-  const handleItemDoubleClick = (item: FileItem) => {
-    if (item.isFolder) {
-      dispatch(setCurrentPath(item.path));
-    } else {
-      console.log('Double click on file:', item.name);
+  useEffect(() => {
+    if (!selecting || pendingAction || showNewFolderModal || showShareModal) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open], .modal-overlay')) return;
+      clearSelection();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [selecting, pendingAction, showNewFolderModal, showShareModal]);
+
+  const togglePage = () => {
+    anchorPath.current = null;
+    const next = new Set(selectedItems);
+    for (const item of pageItems) {
+      if (pageSelected) next.delete(item.path);
+      else next.add(item.path);
+    }
+    setSelectedItems(next);
+  };
+
+  const toggleItem = (index: number, shift: boolean) => {
+    const { path } = pageItems[index];
+    // 范围选择仅作用于本页，不隐式选中其他页的项目。
+    const anchor = shift && selecting ? pageItems.findIndex(item => item.path === anchorPath.current) : -1;
+    const start = anchor < 0 ? index : anchor;
+    if (anchor < 0) anchorPath.current = path;
+    const next = new Set(selectedItems);
+    for (let i = Math.min(start, index); i <= Math.max(start, index); i++) {
+      if (selectedItems.has(path)) next.delete(pageItems[i].path);
+      else next.add(pageItems[i].path);
+    }
+    setSelectedItems(next);
+  };
+
+  const handleRangeKey = (event: React.KeyboardEvent, index: number) => {
+    if (event.key === ' ' && event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat) toggleItem(index, true);
     }
   };
 
@@ -209,6 +278,33 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
   };
 
   // 下载文件
+  const downloadTo = async (selection: FileItem[]) => {
+    if (scanning.current) return;
+    const controller = new AbortController();
+    scanning.current = controller;
+    try {
+      const outcome = await new S3Service(dispatch).downloadSelection(
+        connectionId, bucket.name, currentPath, selection, controller.signal, setScan,
+      );
+      if (!outcome || controller.signal.aborted) return;
+      clearSelection();
+      setResult(outcome.issues.length || !outcome.count ? { kind: 'download', ...outcome } : null);
+    } catch (reason) {
+      if (!controller.signal.aborted) alert(reason instanceof Error ? reason.message : '无法准备下载');
+    } finally {
+      if (scanning.current === controller) {
+        scanning.current = null;
+        setScan(null);
+      }
+    }
+  };
+
+  const cancelScan = () => {
+    scanning.current?.abort();
+    scanning.current = null;
+    setScan(null);
+  };
+
   const handleDownload = async (item: FileItem) => {
     if (item.isFolder) return;
 
@@ -247,31 +343,6 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
     }
   };
 
-  // 删除文件/文件夹
-  const handleDelete = async (item: FileItem) => {
-    const confirmMessage = item.isFolder 
-      ? `确定要删除文件夹 "${item.name}" 及其所有内容吗？` 
-      : `确定要删除文件 "${item.name}" 吗？`;
-    
-    if (!window.confirm(confirmMessage)) return;
-
-    const s3Service = new S3Service(dispatch);
-    
-    try {
-      if (item.isFolder) {
-        await s3Service.deleteFolder(connectionId, bucket.name, item.path);
-      } else {
-        await s3Service.deleteObject(connectionId, bucket.name, item.path);
-      }
-    } catch (err) {
-      console.error('Delete failed:', err);
-      alert(`删除失败: ${err instanceof Error ? err.message : '未知错误'}`);
-    } finally {
-      // 批量删除可能仅部分成功。
-      handleRefresh();
-    }
-  };
-
   const formatSize = (bytes: number): string => {
     if (bytes === 0) return '-';
     
@@ -305,47 +376,73 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
       } : undefined}
     >
       {/* 工具栏 */}
-      <div className="file-toolbar">
-        <div className="toolbar-left">
+      {selecting ? (
+        <div className="file-toolbar batch-toolbar" role="group" aria-label="批量操作">
+          <span className="batch-count" role="status">
+            已选择 {selected.length} 项
+            <span className="batch-detail">（{selectedFolders} 个文件夹、{selected.length - selectedFolders} 个文件）</span>
+          </span>
+          <button className="toolbar-btn batch-page" title={pageAction} onClick={togglePage}>{pageAction}</button>
+          <button className="toolbar-btn batch-download" title="下载到" onClick={() => void downloadTo(selected)}>
+            <FolderDown size={15} />下载到
+          </button>
           <button
-            className="toolbar-btn"
-            onClick={handleNavigateUp}
-            disabled={!currentPath}
-            title="返回上级"
+            className="toolbar-btn primary batch-move"
+            title="移动到"
+            onClick={() => setPendingAction({ kind: 'move', items: selected })}
           >
-            返回上级
+            <FolderInput size={15} />移动到
           </button>
-          <button className="toolbar-btn" onClick={handleRefresh} title="刷新">
-            刷新
+          <button
+            className="toolbar-btn batch-delete"
+            title="删除"
+            onClick={() => setPendingAction({ kind: 'delete', items: selected })}
+          >
+            <Trash2 size={15} />删除
           </button>
-          <button className="toolbar-btn" onClick={handleNewFolderClick} title="新建文件夹">
-            新建文件夹
-          </button>
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={handleFileChange}
-            style={{ display: 'none' }}
-            multiple
-          />
-          <button className="toolbar-btn primary" onClick={handleUploadClick} title="上传文件">
-            上传文件
-          </button>
-          <input
-            type="file"
-            ref={folderInputRef}
-            onChange={handleFileChange}
-            style={{ display: 'none' }}
-            {...{ webkitdirectory: '' }}
-            multiple
-          />
-          <button className="toolbar-btn primary" onClick={handleUploadFolderClick} title="上传文件夹">
-            上传文件夹
-          </button>
+          <button className="toolbar-btn batch-clear" title="取消选择" onClick={clearSelection}>取消选择</button>
         </div>
-        <div className="toolbar-right">
+      ) : (
+        <div className="file-toolbar">
+          <div className="toolbar-left">
+            <button
+              className="toolbar-btn"
+              onClick={handleNavigateUp}
+              disabled={!currentPath}
+              title="返回上级"
+            >
+              返回上级
+            </button>
+            <button className="toolbar-btn" onClick={handleRefresh} title="刷新">
+              刷新
+            </button>
+            <button className="toolbar-btn" onClick={handleNewFolderClick} title="新建文件夹">
+              新建文件夹
+            </button>
+            <input
+              type="file"
+              ref={fileInputRef}
+              onChange={handleFileChange}
+              style={{ display: 'none' }}
+              multiple
+            />
+            <button className="toolbar-btn primary" onClick={handleUploadClick} title="上传文件">
+              上传文件
+            </button>
+            <input
+              type="file"
+              ref={folderInputRef}
+              onChange={handleFileChange}
+              style={{ display: 'none' }}
+              {...{ webkitdirectory: '' }}
+              multiple
+            />
+            <button className="toolbar-btn primary" onClick={handleUploadFolderClick} title="上传文件夹">
+              上传文件夹
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* 面包屑导航 */}
       <div style={{
@@ -355,8 +452,8 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
         alignItems: 'center',
         width: '100%',
         padding: '8px 16px',
-        borderBottom: '1px solid #e0e0e0',
-        backgroundColor: '#fff',
+        borderBottom: '1px solid var(--border-color)',
+        backgroundColor: 'var(--bg-secondary)',
         fontSize: '13px',
         boxSizing: 'border-box',
         overflowX: 'auto',
@@ -375,7 +472,7 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
             <span
               onClick={() => handleBreadcrumbClick(index)}
               style={{
-                color: index === breadcrumb.length - 1 ? '#333' : '#666',
+                color: index === breadcrumb.length - 1 ? 'var(--text-primary)' : 'var(--text-secondary)',
                 cursor: 'pointer',
                 fontWeight: index === breadcrumb.length - 1 ? 500 : 400,
                 whiteSpace: 'nowrap'
@@ -386,6 +483,11 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
           </React.Fragment>
         ))}
       </div>
+
+      {result && (
+        <BatchNotice result={result} bucket={bucket.name}
+          onOpen={path => dispatch(setCurrentPath(path))} onClose={() => setResult(null)} />
+      )}
 
       {/* 文件列表 */}
       <div className="file-list-container" key={page}>
@@ -407,81 +509,106 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
           <table className="file-table">
             <thead>
               <tr>
+                <th className="col-select">
+                  <label title={pageAction}>
+                    <input
+                      className="page-select"
+                      type="checkbox"
+                      aria-label="全选本页"
+                      checked={pageSelected}
+                      ref={input => { if (input) input.indeterminate = pageSelectedCount > 0 && !pageSelected; }}
+                      onChange={togglePage}
+                    />
+                  </label>
+                </th>
                 <th className="col-name">名称</th>
                 <th className="col-size">大小</th>
                 <th className="col-date">修改日期</th>
-                <th className="col-actions">操作</th>
+                <th className="col-actions">{!selecting && '操作'}</th>
               </tr>
             </thead>
             <tbody>
-              {pageItems.map((item) => (
+              {pageItems.map((item, index) => (
                 <tr
                   key={item.path}
                   className={`file-row ${selectedItems.has(item.path) ? 'selected' : ''}`}
-                  onClick={() => handleItemClick(item)}
-                  onDoubleClick={() => handleItemDoubleClick(item)}
+                  onClick={event => {
+                    if (item.isFolder && !event.shiftKey && !selecting) {
+                      dispatch(setCurrentPath(item.path));
+                    } else {
+                      toggleItem(index, event.shiftKey);
+                    }
+                  }}
                 >
+                  <td className="col-select" onClick={event => event.stopPropagation()}>
+                    <label title={`选择 ${item.name || '(未命名)'}`}>
+                      <input
+                        className="row-select"
+                        type="checkbox"
+                        aria-label={`选择 ${item.isFolder ? '文件夹' : '文件'} ${item.name || '(未命名)'}`}
+                        checked={selectedItems.has(item.path)}
+                        onKeyDown={event => handleRangeKey(event, index)}
+                        onChange={event => toggleItem(index, event.nativeEvent instanceof MouseEvent && event.nativeEvent.shiftKey)}
+                      />
+                    </label>
+                  </td>
                   <td className="col-name">
-                    <div className="file-item-wrapper">
+                    <button
+                      className="file-item-wrapper"
+                      title={item.name || '(未命名)'}
+                      onClick={event => {
+                        if (!item.isFolder || event.shiftKey) return;
+                        event.stopPropagation();
+                        dispatch(setCurrentPath(item.path));
+                      }}
+                      onKeyDown={event => handleRangeKey(event, index)}
+                    >
                       {item.isFolder ? (
                         <Folder className="file-icon folder-icon" size={14} />
                       ) : (
                         <FileText className="file-icon file-type-icon" size={14} />
                       )}
                       <span className="file-name">{item.name || '(未命名)'}</span>
-                    </div>
+                    </button>
                   </td>
                   <td className="col-size">{formatSize(item.size || 0)}</td>
                   <td className="col-date">{item.lastModified ? formatDate(item.lastModified) : '-'}</td>
-                  <td className="col-actions">
-                    {!item.isFolder && (
-                      <button
-                        className="action-btn icon-only"
-                        title="下载"
-                        style={{ padding: '4px 6px', borderRadius: '4px' }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDownload(item);
-                        }}
-                        onMouseEnter={(e) => {
-                          (e.currentTarget as HTMLElement).style.setProperty('background-color', '#dcfce7', 'important');
-                        }}
-                        onMouseLeave={(e) => {
-                          e.currentTarget.style.backgroundColor = '';
-                        }}
-                      >
-                        <Download size={14} />
-                      </button>
+                  <td className="col-actions" onClick={event => event.stopPropagation()}>
+                    {!selecting && (
+                      <DropdownMenu.Root modal={false}>
+                        <DropdownMenu.Trigger
+                          className="row-more"
+                          title="更多操作"
+                          aria-label={`${item.name || '(未命名)'} 的更多操作`}
+                        >
+                          <Ellipsis size={17} />
+                        </DropdownMenu.Trigger>
+                        <DropdownMenu.Portal>
+                          <DropdownMenu.Content className="file-actions-menu" align="end" sideOffset={4} collisionPadding={8}>
+                            <DropdownMenu.Item title="下载到" onSelect={() => void downloadTo([item])}>
+                              <FolderDown size={15} />下载到
+                            </DropdownMenu.Item>
+                            <DropdownMenu.Item title="移动" onSelect={() => setPendingAction({ kind: 'move', items: [item] })}>
+                              <FolderInput size={15} />移动到
+                            </DropdownMenu.Item>
+                            {!item.isFolder && (
+                              <>
+                                <DropdownMenu.Item title="下载" onSelect={() => void handleDownload(item)}>
+                                  <Download size={15} />另存为
+                                </DropdownMenu.Item>
+                                <DropdownMenu.Item title="分享" onSelect={() => void handleShare(item)}>
+                                  <Share2 size={15} />分享
+                                </DropdownMenu.Item>
+                              </>
+                            )}
+                            <DropdownMenu.Separator className="file-actions-separator" />
+                            <DropdownMenu.Item title="删除" className="file-actions-delete" onSelect={() => setPendingAction({ kind: 'delete', items: [item] })}>
+                              <Trash2 size={15} />删除
+                            </DropdownMenu.Item>
+                          </DropdownMenu.Content>
+                        </DropdownMenu.Portal>
+                      </DropdownMenu.Root>
                     )}
-                    {!item.isFolder && (
-                      <button
-                        className="action-btn icon-only"
-                        title="分享"
-                        style={{ padding: '4px 6px', borderRadius: '4px' }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleShare(item);
-                        }}
-                        onMouseEnter={(e) => {
-                          (e.currentTarget as HTMLElement).style.setProperty('background-color', '#dcfce7', 'important');
-                        }}
-                        onMouseLeave={(e) => {
-                          e.currentTarget.style.backgroundColor = '';
-                        }}
-                      >
-                        <Share2 size={14} />
-                      </button>
-                    )}
-                    <button
-                      className="action-btn delete icon-only"
-                      title="删除"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDelete(item);
-                      }}
-                    >
-                      <Trash2 size={14} />
-                    </button>
                   </td>
                 </tr>
               ))}
@@ -514,6 +641,18 @@ const DirectoryView: React.FC<DirectoryViewProps> = ({ bucket, connectionId, cur
           </nav>
         )}
       </div>
+
+      {scan && <ScanDialog progress={scan} onCancel={cancelScan} />}
+      {pendingAction?.kind === 'move' && (
+        <MoveDialog items={pendingAction.items} connectionId={connectionId} bucket={bucket}
+          progress={progress} onClose={() => setPendingAction(null)}
+          onConfirm={target => void execute({ kind: 'move', target })} />
+      )}
+      {pendingAction?.kind === 'delete' && (
+        <DeleteDialog items={pendingAction.items} directory={bucket.name + '/' + currentPath}
+          progress={progress} onClose={() => setPendingAction(null)}
+          onConfirm={() => void execute({ kind: 'delete' })} />
+      )}
 
       {/* 新建文件夹弹窗 */}
       {showNewFolderModal && (

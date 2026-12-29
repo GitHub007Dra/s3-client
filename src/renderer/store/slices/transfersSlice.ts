@@ -48,6 +48,15 @@ const transfersSlice = createSlice({
   name: 'transfers',
   initialState,
   reducers: {
+    // 新下载一次入队，等待中的任务不占用正在传输的统计。
+    addTransferTasks: (state, action: PayloadAction<TransferTask[]>) => {
+      for (const task of action.payload) {
+        if (state.tasks[task.id]) continue;
+        state.tasks[task.id] = task;
+        addTaskToStatusList(state, task);
+      }
+    },
+
     // 添加传输任务
     addTransferTask: (state, action: PayloadAction<TransferTask>) => {
       const task = action.payload;
@@ -127,9 +136,9 @@ const transfersSlice = createSlice({
 
     // 清除已完成的任务
     clearCompletedTransfers: (state) => {
-      state.completedTasks.forEach((id) => {
-        delete state.tasks[id];
-      });
+      for (const [id, task] of Object.entries(state.tasks)) {
+        if (task.status === 'completed' || task.status === 'skipped') delete state.tasks[id];
+      }
       state.completedTasks = [];
     },
 
@@ -170,6 +179,7 @@ const transfersSlice = createSlice({
 });
 
 export const {
+  addTransferTasks,
   addTransferTask,
   updateTransferTask,
   pauseTransferTask,

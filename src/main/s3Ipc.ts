@@ -34,7 +34,7 @@ export function registerS3(assertTrustedSender: (event: IpcMainInvokeEvent) => v
   }
 
   // Register only the operations used by the client, never arbitrary SDK commands.
-  const handlers: Omit<DesktopS3, 'upload'> = {
+  const handlers: Omit<DesktopS3, 'upload' | 'readChunk'> = {
     async connect(config) {
       if (!config.id || !config.endpoint || !config.accessKeyId || !config.secretAccessKey) {
         throw new Error('连接配置不完整');
@@ -48,12 +48,12 @@ export function registerS3(assertTrustedSender: (event: IpcMainInvokeEvent) => v
     },
     listBuckets: id => manager.listBuckets(id),
     listObjects: (...args) => manager.listObjects(...args),
+    moveObject: (...args) => manager.moveObject(...args),
     headObject: (...args) => manager.headObject(...args),
     putObject: (...args) => manager.putObject(...args),
     deleteObject: (...args) => manager.deleteObject(...args),
     deleteFolder: (...args) => manager.deleteFolder(...args),
     getPresignedUrl: (...args) => manager.getPresignedUrl(...args),
-    readChunk: (id, ...args) => run(id, signal => readChunk(manager, signal, ...args)),
     async abort(id) { running.get(id)?.abort(); },
   };
   for (const [name, handler] of Object.entries(handlers)) {
@@ -62,12 +62,26 @@ export function registerS3(assertTrustedSender: (event: IpcMainInvokeEvent) => v
       return Reflect.apply(handler, undefined, args);
     });
   }
+  function progress(sender: WebContents, id: string) {
+    return (loaded: number) => {
+      if (sender.isDestroyed()) return;
+      try {
+        sender.send('s3:progress:' + id, loaded);
+      } catch {
+        // 窗口可能在发送期间关闭，进度通知失败不能中断 HTTP 流。
+      }
+    };
+  }
+  ipcMain.handle('s3:readChunk', (event, id: string, connectionId: string, bucket: string, key: string,
+    range: string, ifMatch?: string) => {
+    verify(event);
+    return run(id, signal => readChunk(manager, signal, connectionId, bucket, key, range, ifMatch,
+      progress(event.sender, id)));
+  });
   ipcMain.handle('s3:upload', (event, id: string, connectionId: string, bucket: string, key: string,
     path: string, size: number, modified: number) => {
     verify(event);
     return run(id, signal => uploadFile(manager, signal, connectionId, bucket, key, path, size, modified,
-      loaded => {
-        if (!event.sender.isDestroyed()) event.sender.send('s3:progress:' + id, loaded);
-      }));
+      progress(event.sender, id)));
   });
 }

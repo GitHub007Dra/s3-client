@@ -6,6 +6,8 @@ import {
   type TransferTask,
 } from '../../store/slices/transfersSlice';
 import { StorageService } from '../storageService';
+import { TransferMeter } from '../transferMeter';
+import { trackUpload } from '../uploadQueue';
 
 export class UploadsService {
   private client: UploadClient;
@@ -51,26 +53,19 @@ export class UploadsService {
     UploadsService.running.set(id, run);
     UploadsService.files.set(id, file);
     let task = initial;
-    let lastUpdate = Date.now();
-    this.dispatch(addTransferTask(task));
-    StorageService.saveTransferTask({ ...task, status: 'paused' });
-
+    const releaseTarget = trackUpload(connectionId, bucket, key);
+    const meter = new TransferMeter(0, total, sample => {
+      if (!signal.aborted && UploadsService.running.get(id) === run) {
+        this.dispatch(updateTransferTask({ id, ...sample }));
+      }
+    });
     try {
+      this.dispatch(addTransferTask(task));
+      StorageService.saveTransferTask({ ...task, status: 'paused' });
       const response = await this.client.upload(connectionId, bucket, key, file, signal, (loaded) => {
         // 已中断或已被新一轮上传替换的回调不能覆盖新状态。
         if (signal.aborted || UploadsService.running.get(id) !== run) return;
-        const now = Date.now();
-        const elapsed = now - lastUpdate;
-        const transferred = Math.min(total, Math.max(task.transferred, loaded));
-        task = {
-          ...task, transferred, progress: total ? transferred / total * 100 : 0,
-          speed: elapsed > 0 ? (transferred - task.transferred) * 1000 / elapsed : 0,
-          updatedAt: new Date(),
-        };
-        lastUpdate = now;
-        this.dispatch(updateTransferTask({
-          id, transferred, progress: task.progress, speed: task.speed,
-        }));
+        meter.update(loaded);
       });
       signal.throwIfAborted();
       task = {
@@ -88,6 +83,7 @@ export class UploadsService {
     } catch (error) {
       task = {
         ...task,
+        transferred: meter.bytes, progress: total ? meter.bytes / total * 100 : 0,
         status: run.cancelled ? 'cancelled' : signal.aborted ? 'paused' : 'failed',
         error: signal.aborted ? undefined : error instanceof Error ? error.message : '上传失败',
         speed: 0, updatedAt: new Date(),
@@ -102,6 +98,8 @@ export class UploadsService {
       if (signal.aborted) throw new DOMException('上传已停止', 'AbortError');
       throw error;
     } finally {
+      meter.stop();
+      releaseTarget();
       UploadsService.running.delete(id);
     }
   }

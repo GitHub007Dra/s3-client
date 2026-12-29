@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * S3 Client 多平台多架构构建脚本
+ * S3client 多平台多架构构建脚本
  *
  * 支持构建以下 6 个安装包：
  * - macOS: x64 (Intel), arm64 (Apple Silicon)
@@ -205,7 +205,7 @@ function listArtifacts() {
  */
 function showHelp() {
   console.log(`
-${colors.bright}S3 Client 多平台构建脚本${colors.reset}
+${colors.bright}S3client 多平台构建脚本${colors.reset}
 
 ${colors.bright}用法:${colors.reset}
   node build-all.js [选项]
@@ -240,7 +240,7 @@ async function main() {
   }
   
   console.log(`\n${colors.bright}${colors.cyan}╔════════════════════════════════════════╗${colors.reset}`);
-  console.log(`${colors.bright}${colors.cyan}║     S3 Client 多平台构建脚本           ║${colors.reset}`);
+  console.log(`${colors.bright}${colors.cyan}║        S3client 多平台构建脚本         ║${colors.reset}`);
   console.log(`${colors.bright}${colors.cyan}╚════════════════════════════════════════╝${colors.reset}\n`);
   
   // 清理

@@ -7,6 +7,9 @@ import ConnectionModal from './components/ConnectionModal';
 import TransferProgress from './components/TransferProgress';
 import type { ConnectionItem } from './shared/types';
 import './App.css';
+import './components/MoveDialog.css';
+import './components/BatchToolbar.css';
+import './components/BatchActions.css';
 
 // 内部组件
 function AppContent() {
@@ -37,7 +40,7 @@ function AppContent() {
   return (
     <div className="app-container">
       <header className="app-header">
-        <h1 className="app-title">S3 客户端</h1>
+        <h1 className="app-title">S3client</h1>
       </header>
       
       <main className="app-main">
@@ -67,7 +70,7 @@ function AppContent() {
           ) : (
             <div className="workspace-empty">
               <div className="empty-icon">📁</div>
-              <h2 className="empty-title">欢迎使用 S3 客户端</h2>
+              <h2 className="empty-title">欢迎使用 S3client</h2>
               <p className="empty-description">
                 这是一个跨平台的 S3 客户端工具，支持 AWS S3、MinIO、Cloudflare R2、阿里云 OSS、腾讯云 COS 等多种 S3 兼容存储服务。
               </p>
@@ -87,7 +90,7 @@ function AppContent() {
                 <h3>功能特性：</h3>
                 <ul>
                   <li>✓ 自定义目录结构管理连接</li>
-                  <li>✓ 文件上传下载、文件夹上传</li>
+                  <li>✓ 文件和文件夹批量上传、下载</li>
                   <li>✓ 分片上传大文件</li>
                   <li>✓ 预签名链接生成</li>
                   <li>✓ 拖拽支持</li>

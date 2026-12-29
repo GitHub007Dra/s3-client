@@ -1,7 +1,7 @@
-# S3 Client 应用图标生成提示词
+# S3client 应用图标生成提示词
 
 ## 应用信息
-- **应用名称**: S3 Client
+- **应用名称**: S3client
 - **应用类型**: AWS S3 云存储管理桌面应用
 - **平台**: macOS (Electron 应用)
 

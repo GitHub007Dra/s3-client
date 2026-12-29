@@ -1,0 +1,157 @@
+.file-browser {
+  container-name: files;
+  container-type: inline-size;
+  background: var(--bg-secondary);
+}
+
+.file-toolbar,
+.file-statusbar {
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  border-color: var(--border-color);
+}
+
+.file-toolbar .toolbar-left { flex-wrap: wrap; }
+
+/* 传输中心折叠时依然可见，给它留出空间，避免遮住分页和最后一行的菜单。 */
+.app-container:has(.file-browser) .transfer-floating-indicator {
+  padding-block: 4px;
+  gap: 2px;
+}
+.app-container:has(.transfer-floating-indicator, .transfer-panel-overlay) .file-statusbar {
+  min-height: 50px;
+  padding-right: 176px;
+}
+
+.file-browser .toolbar-btn { white-space: nowrap; }
+.file-browser .toolbar-btn:not(.primary) {
+  background: var(--bg-secondary);
+  border-color: var(--border-color);
+  color: var(--text-primary);
+}
+.file-browser .toolbar-btn:not(.primary):enabled:hover { background: var(--bg-hover); }
+
+.file-browser .batch-toolbar {
+  display: flex;
+  justify-content: flex-start;
+  background: color-mix(in srgb, #10b981 9%, var(--bg-secondary));
+}
+
+.batch-toolbar .toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.batch-count {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: light-dark(#047857, #6ee7b7);
+  white-space: nowrap;
+}
+
+.batch-detail { color: var(--text-secondary); font-size: 12px; font-weight: 400; }
+.file-browser .batch-toolbar .batch-download {
+  color: light-dark(#047857, #6ee7b7);
+  border-color: color-mix(in srgb, #10b981 55%, var(--bg-secondary));
+}
+.file-browser .batch-toolbar .batch-download:enabled:hover {
+  background: color-mix(in srgb, #10b981 14%, var(--bg-secondary));
+}
+.batch-toolbar .batch-move { border-color: #047857; background: #047857; }
+.batch-toolbar .batch-move:hover { background: #065f46; }
+.file-browser .batch-toolbar .batch-delete {
+  color: light-dark(#be123c, #fda4af);
+  border-color: color-mix(in srgb, var(--accent-red) 40%, var(--bg-secondary));
+}
+
+.file-browser .batch-toolbar .batch-delete:enabled:hover {
+  background: color-mix(in srgb, var(--accent-red) 12%, var(--bg-secondary));
+}
+
+.file-table :is(td, th).col-select { width: 44px; padding: 0; }
+.file-table .col-select label {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  min-height: 38px;
+  cursor: pointer;
+}
+
+.col-select input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: light-dark(#047857, #34d399);
+  cursor: pointer;
+}
+
+.file-table :is(td, th).col-name { padding-left: 0; }
+.file-table .file-item-wrapper { max-width: 100%; cursor: pointer; }
+.file-table .file-item-wrapper:hover .file-name { text-decoration: underline; }
+.file-table .file-row { user-select: none; }
+.file-table .file-row.selected {
+  background: color-mix(in srgb, #10b981 9%, var(--bg-secondary));
+}
+
+.file-table :is(td, th).col-actions {
+  width: 60px;
+  padding: 4px 10px;
+  text-align: center;
+}
+
+.row-more {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 30px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  vertical-align: middle;
+}
+.row-more:is(:hover, [data-state=open]) { color: var(--text-heading); background: var(--bg-secondary); }
+
+.file-actions-menu {
+  min-width: 136px;
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 13px;
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  box-shadow: var(--shadow-lg);
+  z-index: 1100;
+}
+
+.file-actions-menu [role=menuitem] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.file-actions-menu [data-highlighted] { background: var(--bg-hover); outline: none; }
+.file-actions-separator { height: 1px; background: var(--border-color); margin: 4px; }
+.file-actions-delete { color: light-dark(#be123c, #fda4af); }
+
+@container files (max-width: 775px) {
+  .batch-detail { display: none; }
+  .file-toolbar { padding-inline: 10px; }
+  .file-browser .toolbar-btn { padding-inline: 8px; }
+}
+
+@container files (max-width: 480px) {
+  .file-toolbar, .file-toolbar .toolbar-left { gap: 5px; }
+  .batch-toolbar svg { display: none; }
+  .file-browser .toolbar-btn { padding-inline: 6px; }
+}

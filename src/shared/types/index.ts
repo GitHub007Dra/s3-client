@@ -137,6 +137,7 @@ export interface UploadsState {
 export type TransferType = 'upload' | 'download';
 export type TransferStatus =
   | 'pending'
+  | 'skipped'
   | 'uploading'
   | 'downloading'
   | 'paused'
@@ -158,6 +159,8 @@ export interface TransferTask {
   id: string;
   type: TransferType;
   fileName: string;
+  relativePath?: string;
+  committing?: boolean;
   file?: File;
   key: string;
   bucket: string;

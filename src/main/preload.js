@@ -7,3 +7,5 @@ contextBridge.exposeInMainWorld('credentialsStore', {
 });
 
 require('./s3Preload');
+
+require('./downloadPreload');

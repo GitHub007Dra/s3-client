@@ -12,6 +12,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { S3ClientManager } from '../src/shared/s3-client';
 import { ObjectsService, toDirectoryItems } from '../src/renderer/services/modules/objects';
+import { uploadBatch } from '../src/renderer/services/uploadQueue';
 
 type Command = ListObjectsCommand | DeleteObjectCommand | DeleteObjectsCommand | GetObjectCommand;
 
@@ -48,6 +49,28 @@ test('目录浏览使用分隔符并读取目录页和文件页，隐藏自身�
   const items = toDirectoryItems(results, 'test/');
   assert.deepEqual(items.map(item => item.path), ['test/a/', 'test/empty/', 'test/b']);
   assert.equal(items[2].size, 50);
+});
+
+test('有上传任务时禁止删除目标文件和父目录，完成后解除限制', async t => {
+  const manager = S3ClientManager.getInstance();
+  const removeFile = t.mock.method(manager, 'deleteObject', async () => {});
+  const removeFolder = t.mock.method(manager, 'deleteFolder', async () => {});
+  const service = new ObjectsService(manager);
+  const batch = uploadBatch(
+    { connectionId: 'id', bucket: 'bucket', prefix: 'test/sub/' },
+    [new File(['demo'], 'a.txt')], async () => {},
+  );
+  await Promise.all([
+    assert.rejects(service.deleteObject('id', 'bucket', 'test/sub/a.txt'), /正在上传/),
+    assert.rejects(service.deleteFolder('id', 'bucket', 'test/'), /正在上传/),
+  ]);
+  assert.equal(removeFile.mock.callCount(), 0);
+  assert.equal(removeFolder.mock.callCount(), 0);
+  await batch;
+  await service.deleteObject('id', 'bucket', 'test/sub/a.txt');
+  await service.deleteFolder('id', 'bucket', 'test/');
+  assert.equal(removeFile.mock.callCount(), 1);
+  assert.equal(removeFolder.mock.callCount(), 1);
 });
 
 test('1001 个对象按最后一个 Key 续页，递归删除按 1000 个一批且不遗漏目录标记', async t => {
@@ -120,6 +143,23 @@ test('仅在明确不支持批量删除时降级为逐个删除', async t => {
   assert.deepEqual(deleted, ['test/', 'test/child']);
 });
 
+test('单项删除与不支持批量删除时的降级请求不会发送可能被合并的点路径', async t => {
+  let deletes = 0;
+  const manager = mockClient(t, command => {
+    if (command instanceof ListObjectsCommand) {
+      return { Contents: [{ Key: 'test/safe' }, { Key: 'test/../other' }] };
+    }
+    if (command instanceof DeleteObjectsCommand) {
+      throw Object.assign(new Error('Unsupported'), { name: 'NotImplemented' });
+    }
+    deletes++;
+    return {};
+  });
+  await assert.rejects(manager.deleteObject('id', 'bucket', 'test/./other'), /无法安全删除/);
+  await assert.rejects(manager.deleteFolder('id', 'bucket', 'test/'), /无法安全删除/);
+  assert.equal(deletes, 0);
+});
+
 test('批量删除的部分失败和权限错误必须上报，不重试单项', async t => {
   const manager = mockClient(t, command => {
     if (command instanceof ListObjectsCommand) return { Contents: [{ Key: 'test/a' }] };
@@ -129,6 +169,19 @@ test('批量删除的部分失败和权限错误必须上报，不重试单项',
   });
   await assert.rejects(manager.deleteFolder('id', 'bucket', 'test/'), /test\/a.*AccessDenied/);
   await assert.rejects(manager.deleteFolder('id', 'denied', 'test/'), /Denied/);
+});
+
+test('服务仍报 MissingArgument 时不擅自重放删除请求', async t => {
+  const calls: string[] = [];
+  const manager = mockClient(t, command => {
+    calls.push(command.constructor.name);
+    if (command instanceof ListObjectsCommand) return { Contents: [{ Key: 'agent/agent/' }] };
+    throw Object.assign(new Error('Missing Some Required Arguments.'), {
+      name: 'MissingArgument', $metadata: { httpStatusCode: 400 },
+    });
+  });
+  await assert.rejects(manager.deleteFolder('id', 'bucket', 'agent/agent/'), { name: 'MissingArgument' });
+  assert.deepEqual(calls, ['ListObjectsCommand', 'DeleteObjectsCommand']);
 });
 
 test('分块下载传递 IfMatch 与 AbortSignal', async t => {

@@ -1,3 +1,4 @@
+import { overlapsUpload } from '../uploadQueue';
 import type { ObjectClient } from '../s3Bridge';
 import type { S3Object, FileItem, PresignedUrl } from '../../../shared/types';
 
@@ -55,10 +56,25 @@ export class ObjectsService {
    * 删除对象
    */
   async deleteObject(connectionId: string, bucket: string, key: string): Promise<void> {
+    this.assertCanDelete(connectionId, bucket, key);
     await this.s3ClientManager.deleteObject(connectionId, bucket, key);
   }
 
+  private assertCanDelete(connectionId: string, bucket: string, path: string) {
+    if (overlapsUpload(connectionId, bucket, path)) {
+      throw new Error('该路径还有文件正在上传，请等上传完成后再删除');
+    }
+  }
+
+  async moveObject(connectionId: string, bucket: string, sourceKey: string, destinationKey: string) {
+    if (overlapsUpload(connectionId, bucket, sourceKey) || overlapsUpload(connectionId, bucket, destinationKey)) {
+      throw new Error('源路径或目标路径还有文件正在上传，请等上传完成后再移动');
+    }
+    return this.s3ClientManager.moveObject(connectionId, bucket, sourceKey, destinationKey);
+  }
+
   async deleteFolder(connectionId: string, bucket: string, prefix: string): Promise<void> {
+    this.assertCanDelete(connectionId, bucket, prefix);
     await this.s3ClientManager.deleteFolder(connectionId, bucket, prefix);
   }
 

@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
   CreateMultipartUploadCommand,
   PutObjectCommand,
+  S3Client,
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { uploadFile } from '../src/main/s3Transfers';
@@ -68,6 +73,58 @@ test('取消小文件时中断其底层请求，另一任务仍可完成', async
   await cancelled;
   assert.ok(interrupted);
   assert.deepEqual(progress, [1]);
+});
+
+test('上传在响应前报告中间进度，SDK 重试使用完整签名内容且不重复计数', { timeout: 10000 }, async t => {
+  const bytes = Buffer.alloc(512 * 1024, 42);
+  const attempts: { body: Buffer; hash: unknown; length?: string; encoding?: string; progress: number[] }[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    // 等待应答期间没有新的写入，仍需补报除最后一块外已发送的全部内容。
+    if (!attempts.length) await delay(150);
+    attempts.push({
+      body: Buffer.concat(chunks),
+      hash: request.headers['x-amz-content-sha256'],
+      length: request.headers['content-length'],
+      encoding: request.headers['content-encoding'],
+      progress: [...progress],
+    });
+    if (attempts.length === 1) {
+      response.writeHead(503, { 'Content-Type': 'application/xml' });
+      response.end('<Error><Code>ServiceUnavailable</Code></Error>');
+    } else {
+      response.writeHead(200, { ETag: 'done' });
+      response.end();
+    }
+  });
+  t.after(() => { server.close(); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const client = new S3Client({
+    endpoint: 'http://127.0.0.1:' + address.port, region: 'us-east-1', forcePathStyle: true,
+    credentials: { accessKeyId: 'mock', secretAccessKey: 'mock' }, maxAttempts: 2,
+  });
+  t.after(() => client.destroy());
+  const { start, progress } = await setup(t, bytes, (command, options) => {
+    assert.ok(command instanceof PutObjectCommand);
+    return client.send(command, options);
+  });
+
+  assert.deepEqual(await start(), { ETag: 'done' });
+  assert.equal(attempts.length, 2);
+  for (const attempt of attempts) {
+    assert.deepEqual(attempt.body, bytes);
+    assert.equal(attempt.hash, createHash('sha256').update(bytes).digest('hex'));
+    assert.equal(attempt.length, String(bytes.length));
+    assert.equal(attempt.encoding, undefined);
+    assert.equal(attempt.progress.at(-1), bytes.length - 64 * 1024);
+    assert.ok(attempt.progress.every(value => value > 0 && value < bytes.length));
+  }
+  assert.deepEqual(attempts[1].progress, attempts[0].progress);
+  assert.deepEqual(progress, [...attempts[0].progress, bytes.length]);
 });
 
 test('分片并发完成后按编号提交，各段字节与进度均正确', async t => {

@@ -3,7 +3,7 @@ export type { ObjectClient } from '../../shared/s3Api';
 
 export interface DownloadClient extends Pick<ObjectClient, 'headObject'> {
   getObject(connectionId: string, bucket: string, key: string, range: string,
-    options?: { signal?: AbortSignal; ifMatch?: string }
+    options?: { signal?: AbortSignal; ifMatch?: string; onProgress?: (loaded: number) => void }
   ): Promise<Omit<Chunk, 'bytes'> & { Body: { transformToByteArray(): Promise<Uint8Array> } }>;
 }
 
@@ -13,7 +13,7 @@ export interface UploadClient {
 }
 
 function api(): DesktopS3 {
-  if (!window.desktopS3) throw new Error('请在 S3 客户端桌面应用中使用存储服务');
+  if (!window.desktopS3) throw new Error('请在 S3client 桌面应用中使用存储服务');
   return window.desktopS3;
 }
 
@@ -40,6 +40,7 @@ export const s3: BucketClient & ObjectClient & DownloadClient & UploadClient = {
   disconnect: id => api().disconnect(id),
   listBuckets: id => api().listBuckets(id),
   listObjects: (...args) => api().listObjects(...args),
+  moveObject: (...args) => api().moveObject(...args),
   headObject: (...args) => api().headObject(...args),
   putObject: (...args) => api().putObject(...args),
   deleteObject: (...args) => api().deleteObject(...args),
@@ -47,7 +48,7 @@ export const s3: BucketClient & ObjectClient & DownloadClient & UploadClient = {
   getPresignedUrl: (...args) => api().getPresignedUrl(...args),
   async getObject(connectionId, bucket, key, range, options) {
     const { bytes, ...meta } = await cancellable(options?.signal, id =>
-      api().readChunk(id, connectionId, bucket, key, range, options?.ifMatch));
+      api().readChunk(id, connectionId, bucket, key, range, options?.ifMatch, options?.onProgress));
     return { ...meta, Body: { transformToByteArray: async () => bytes } };
   },
   upload: (connectionId, bucket, key, file, signal, onProgress) =>

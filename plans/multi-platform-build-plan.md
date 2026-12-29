@@ -1,7 +1,7 @@
-# S3 Client 多平台多架构构建计划
+# S3client 多平台多架构构建计划
 
 ## 需求理解
-为 S3 Client Electron 应用构建 **6 个安装包**：
+为 S3client Electron 应用构建 **6 个安装包**：
 
 | 平台 | AMD64/x64 | ARM64 |
 |------|-----------|-------|
@@ -12,16 +12,16 @@
 ## 构建产物说明
 
 ### macOS
-- `S3 Client-0.0.0-mac-x64.dmg` - Intel Mac
-- `S3 Client-0.0.0-mac-arm64.dmg` - Apple Silicon (M1/M2/M3)
+- `S3client-0.0.0-mac-x64.dmg` - Intel Mac
+- `S3client-0.0.0-mac-arm64.dmg` - Apple Silicon (M1/M2/M3)
 
 ### Windows
-- `S3 Client-0.0.0-win-x64.exe` - 64位 Intel/AMD
-- `S3 Client-0.0.0-win-arm64.exe` - ARM64 (Surface Pro X 等)
+- `S3client-0.0.0-win-x64.exe` - 64位 Intel/AMD
+- `S3client-0.0.0-win-arm64.exe` - ARM64 (Surface Pro X 等)
 
 ### Linux
-- `S3 Client-0.0.0-linux-x64.AppImage` - 64位 x86
-- `S3 Client-0.0.0-linux-arm64.AppImage` - ARM64 (Raspberry Pi 等)
+- `S3client-0.0.0-linux-x64.AppImage` - 64位 x86
+- `S3client-0.0.0-linux-arm64.AppImage` - ARM64 (Raspberry Pi 等)
 
 ## 文件修改清单
 

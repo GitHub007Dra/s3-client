@@ -8,8 +8,36 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
+import { copySource, moveObjects } from './move';
 import type { ConnectionConfig, S3Bucket, S3Object } from '../types';
 export type { ConnectionConfig, S3Bucket, S3Object, S3ServiceConfig } from '../types';
+
+// URL 序列化可能折叠独立的点路径段。不能将这样的键交给单对象 DELETE。
+function assertDeleteKey(key: string) {
+  if (!key || key.split('/').some(part => part === '.' || part === '..')) {
+    throw new Error('无法安全删除空对象键或包含独立 . 或 .. 路径段的对象');
+  }
+}
+
+function deleteBatch(client: S3Client, bucket: string, keys: string[]) {
+  const command = new DeleteObjectsCommand({
+    Bucket: bucket,
+    Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true },
+  });
+  // OSS 等服务仍要求 Content-MD5。SDK 默认的 CRC32 无法替代它。
+  // 在 XML 序列化之后、签名之前对实际发送的字节计算，保留 SDK 原有校验头。
+  command.middlewareStack.add(next => async args => {
+    const { headers, body } = args.request as { headers: Record<string, string>; body: unknown };
+    if (typeof body !== 'string' && !(body instanceof Uint8Array)) {
+      throw new Error('无法校验批量删除请求，已停止删除');
+    }
+    const checksum = new client.config.md5();
+    checksum.update(body);
+    headers['content-md5'] = client.config.base64Encoder(await checksum.digest());
+    return next(args);
+  }, { step: 'build', priority: 'low', name: 'deleteObjectsContentMd5' });
+  return client.send(command);
+}
 
 export class S3ClientManager {
   private clients: Map<string, S3Client> = new Map();
@@ -217,10 +245,7 @@ export class S3ClientManager {
       const batch = allKeys.slice(i, i + 1000);
       if (batchSupported) {
         try {
-          const result = await client.send(new DeleteObjectsCommand({
-            Bucket: bucket,
-            Delete: { Objects: batch.map(Key => ({ Key })), Quiet: true },
-          }));
+          const result = await deleteBatch(client, bucket, batch);
           // DeleteObjects 即使 HTTP 200 也可能仅部分成功。
           const failure = result.Errors?.[0];
           if (failure) {
@@ -238,6 +263,7 @@ export class S3ClientManager {
           batchSupported = false;
         }
       }
+      batch.forEach(assertDeleteKey);
       for (const key of batch) {
         await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
       }
@@ -284,6 +310,7 @@ export class S3ClientManager {
   }
 
   async deleteObject(connectionId: string, bucket: string, key: string): Promise<void> {
+    assertDeleteKey(key);
     const client = this.getClient(connectionId);
     if (!client) throw new Error('No client found for connection');
 
@@ -295,12 +322,22 @@ export class S3ClientManager {
     await client.send(command);
   }
 
+  async moveObject(
+    connectionId: string, bucket: string, sourceKey: string, destinationKey: string,
+  ): Promise<{ moved: number }> {
+    const client = this.getClient(connectionId);
+    if (!client) throw new Error('请先连接存储服务');
+    // 绑定本次移动的客户端，避免中途切换连接导致分页或删除操作跨服务执行。
+    return moveObjects(client, bucket, sourceKey, destinationKey,
+      (prefix, delimiter) => this.objectPages(client, bucket, prefix, delimiter));
+  }
+
   async copyObject(connectionId: string, sourceBucket: string, sourceKey: string, destinationBucket: string, destinationKey: string): Promise<S3Object> {
     const client = this.getClient(connectionId);
     if (!client) throw new Error('No client found for connection');
 
     const command = new CopyObjectCommand({
-      CopySource: `${sourceBucket}/${sourceKey}`,
+      CopySource: copySource(sourceBucket, sourceKey),
       Bucket: destinationBucket,
       Key: destinationKey
     });

@@ -1,0 +1,51 @@
+.delete-content {
+  display: grid;
+  gap: 14px;
+  padding: 16px 20px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+.delete-content ul {
+  overflow-y: auto;
+  max-height: min(30vh, 240px);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-primary);
+}
+
+.delete-content li {
+  padding: 8px 12px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--text-primary);
+}
+
+.delete-content li + li { border-top: 1px solid var(--border-color); }
+.delete-content svg { flex: none; color: var(--text-secondary); }
+.delete-content bdi, .batch-result bdi { white-space: pre-wrap; color: var(--text-primary); }
+.delete-dialog .modal-title svg, #delete-warning { color: light-dark(#be123c, #fda4af); }
+.delete-dialog .delete-confirm { background: #be123c; color: white; }
+.delete-dialog .delete-confirm:enabled:hover { background: #9f1239; color: white; }
+
+.batch-result {
+  flex: none;
+  max-height: 32%;
+  overflow-y: auto;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.batch-summary { display: flex; gap: 8px; align-items: center; }
+.batch-summary > svg { color: light-dark(#047857, #6ee7b7); flex: none; }
+.batch-result:has(details) .batch-summary > svg { color: light-dark(#b45309, #fbbf24); }
+.batch-summary span { flex: 1; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.batch-result button { color: var(--accent-blue-hover); padding: 4px; cursor: pointer; flex: none; }
+.batch-result button:hover { text-decoration: underline; }
+.batch-result details { overflow-wrap: anywhere; padding-left: 24px; color: var(--text-secondary); }
+.batch-result summary { cursor: pointer; }
+.batch-result li { white-space: pre-wrap; padding: 4px 0; }

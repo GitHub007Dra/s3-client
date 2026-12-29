@@ -6,12 +6,14 @@ export { DownloadsService } from './downloads';
 export { ConnectionsService } from './connections';
 
 import { s3 } from '../s3Bridge';
-import type { ConnectionConfig, S3Bucket, S3Object, PresignedUrl, TransferTask } from '../../../shared/types';
+import { forgetDownloads } from '../localDownloads';
+import type { ConnectionConfig, S3Bucket, S3Object, PresignedUrl, TransferTask, FileItem } from '../../../shared/types';
+import { prepareDirectoryDownload } from '../directoryDownload';
+import type { BatchProgress } from '../fileBatch';
 import type { AppDispatch } from '../../store';
 import {
   removeTransferTask,
   cancelTransferTask,
-  resumeTransferTask,
 } from '../../store/slices/transfersSlice';
 import { BucketsService } from './buckets';
 import { ObjectsService } from './objects';
@@ -78,6 +80,10 @@ export class S3Service {
     return this.objectsService.deleteObject(connectionId, bucket, key);
   }
 
+  moveObject(connectionId: string, bucket: string, sourceKey: string, destinationKey: string) {
+    return this.objectsService.moveObject(connectionId, bucket, sourceKey, destinationKey);
+  }
+
   async deleteFolder(connectionId: string, bucket: string, prefix: string): Promise<void> {
     return this.objectsService.deleteFolder(connectionId, bucket, prefix);
   }
@@ -110,6 +116,32 @@ export class S3Service {
 
   // ==================== 下载操作 ====================
 
+  async downloadSelection(
+    connectionId: string, bucket: string, prefix: string, items: readonly FileItem[],
+    signal: AbortSignal, onProgress: (value: BatchProgress) => void,
+  ) {
+    const token = await window.downloads.chooseDirectory();
+    if (!token) return null;
+    let queued = false;
+    try {
+      const { files, directories, issues } = await prepareDirectoryDownload({
+        prefix, items, signal, onProgress,
+        list: folder => s3.listObjects(connectionId, bucket, folder),
+        ensureDirectory: path => window.downloads.ensureDirectory(token, path),
+      });
+      signal.throwIfAborted();
+      if (files.length) {
+        // 交给队列后，由任务管理目录授权的生命周期，包括暂停和失败重试。
+        const completion = this.downloadsService.downloadToDirectory(connectionId, bucket, token, files);
+        queued = true;
+        void completion.catch(error => alert(error instanceof Error ? error.message : '无法启动下载队列'));
+      }
+      return { count: files.length, directories, issues };
+    } finally {
+      if (!queued) await window.downloads.releaseDirectory(token);
+    }
+  }
+
   async downloadFile(connectionId: string, bucket: string, key: string, fileName: string): Promise<TransferTask> {
     return this.downloadsService.downloadFile(connectionId, bucket, key, fileName);
   }
@@ -119,7 +151,7 @@ export class S3Service {
   }
 
   cancelDownload(taskId: string): void {
-    return this.downloadsService.cancelDownload(taskId);
+    this.downloadsService.cancelDownload(taskId);
   }
 
   // ==================== 连接管理 ====================
@@ -145,26 +177,26 @@ export class S3Service {
    */
   cancelTransfer(taskId: string): void {
     // 取消上传或下载
+    if (!this.downloadsService.cancelDownload(taskId)) return;
     this.uploadsService.cancelUpload(taskId);
-    this.downloadsService.cancelDownload(taskId);
     this.dispatch(cancelTransferTask(taskId));
   }
 
   removeTransfer(taskId: string): void {
+    if (!this.downloadsService.cancelDownload(taskId)) return;
     this.uploadsService.cancelUpload(taskId);
-    this.downloadsService.cancelDownload(taskId);
+    forgetDownloads([taskId]);
     this.dispatch(removeTransferTask(taskId));
   }
 
-  async resumeTransfer(task: TransferTask, file?: File, fileHandle?: FileSystemFileHandle): Promise<void> {
+  async resumeTransfer(task: TransferTask, file?: File): Promise<void> {
     if (task.status !== 'failed' && task.status !== 'paused') return;
     if (task.type === 'upload') {
       const source = file ?? this.uploadsService.getUploadFile(task.id);
       if (!source) throw new Error('请选择原始文件以重新上传');
       await this.uploadsService.restartUpload(task, source);
     } else {
-      this.dispatch(resumeTransferTask(task.id));
-      await this.downloadsService.resumeDownload(task, fileHandle);
+      await this.downloadsService.resumeDownload(task);
     }
   }
 }
