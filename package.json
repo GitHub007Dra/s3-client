@@ -1,7 +1,7 @@
 {
   "name": "s3-client",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.2.0",
   "main": "dist/main/index.js",
   "scripts": {
     "dev": "node build.js && node dev.mjs",
